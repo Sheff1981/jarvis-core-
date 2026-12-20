@@ -1,6 +1,7 @@
 """Non-destructive migration from the original projects schema."""
 import os
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from jarvis.projects import Projects
@@ -10,7 +11,7 @@ class LegacyMigrationTests(unittest.TestCase):
     def test_original_schema_survives_migration_and_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "legacy.db")
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.execute("""CREATE TABLE projects (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'active',

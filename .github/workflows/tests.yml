@@ -4,6 +4,11 @@ on:
   push:
   pull_request:
 
+# JARVIS uses Russian text; do not let the runner ANSI code page corrupt logs.
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
 jobs:
   test:
     strategy:
