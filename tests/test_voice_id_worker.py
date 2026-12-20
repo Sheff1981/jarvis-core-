@@ -18,7 +18,7 @@ class Recognizer:
 
 
 def phrase():
-    return [bytes([1, 0]) * 320] * 15 + [bytes(640)] * 25
+    return [bytes([0, 8]) * 320] * 15 + [bytes(640)] * 25
 
 
 class VoiceIDWorkerTests(unittest.TestCase):
@@ -28,14 +28,15 @@ class VoiceIDWorkerTests(unittest.TestCase):
         worker = VoiceIDWorker(gate, lambda: Recognizer(seen), heard.append)
         worker.start()
         for frame in phrase():
-            worker.submit(frame)
-            time.sleep(0.001)
+            self.assertTrue(worker.submit(frame))
+            time.sleep(0.005)
         for _ in range(100):
             if worker.accepted or worker.rejected or worker.error:
                 break
             time.sleep(0.01)
         worker.stop()
         self.assertIsNone(worker.error)
+        self.assertEqual(worker.accepted + worker.rejected, 1)
         return heard, seen
 
     def test_owner_accepted(self):

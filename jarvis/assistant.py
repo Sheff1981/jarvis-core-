@@ -53,13 +53,6 @@ MODEL_QUESTION = re.compile(
 )
 
 
-PROJECT_LIST = re.compile(
-    r"^(?:(?:джарвис|слушай джарвис)[,\s]+)?"
-    r"(?:какие (?:у нас |мои )?проекты|покажи (?:мои |наши )?проекты|"
-    r"перечисли (?:мои |наши )?проекты|список (?:моих |наших )?проектов)"
-    r"[?.!\s]*$", re.IGNORECASE
-)
-
 
 class Assistant:
     def __init__(self, db_path="jarvis.db", model="qwen2.5:3b", llm=None, use_conversation_core=False):
@@ -73,8 +66,14 @@ class Assistant:
                                   if use_conversation_core else None)
         self.facts = FactStore(db_path)
         self.code_dialogue = CodeDraftDialogue(db_path)
-        if hasattr(self.llm, "history") and hasattr(self.llm, "max_turns"):
-            self.llm.history = self.conversations.recent(self.llm.max_turns)
+        turns = getattr(self.llm, "max_turns", None)
+        if type(turns) is int and turns > 0 and hasattr(self.llm, "history"):
+            self.llm.history = self.conversations.recent(turns)
+
+    def cancel_pending(self):
+        self.action_dialogue.close()
+        self.code_dialogue.close()
+        self.dialogue.cancel_pending()
 
     def respond(self, phrase):
         if not isinstance(phrase, str):
@@ -83,56 +82,48 @@ class Assistant:
         if not phrase:
             return "Я слушаю."
         if phrase.casefold().strip(" .,!?") == "привет джарвис":
+            self.cancel_pending()
             return "Привет, Саня. Я заговорил!"
         if phrase.casefold() in ("очисти историю разговора", "забудь наш разговор"):
             self.clear_conversation()
             return "История разговора удалена из локальной памяти."
-        if phrase.casefold() in ("стоп", "джарвис стоп", "джарвис, стоп", "отмена", "джарвис отмена"):
-            self.action_dialogue.close()
-            self.code_dialogue.close()
+        if phrase.casefold().rstrip("?.! ") in ("стоп", "джарвис стоп", "джарвис, стоп", "выход",
+                                               "отмена", "не запоминай", "джарвис отмена"):
+            self.cancel_pending()
             return "Ожидающее действие отменено."
-        if IDENTITY_QUESTION.fullmatch(phrase) and self.action_dialogue.pending is None:
+        mode_reply = self.modes.switch(phrase)
+        if mode_reply is not None:
+            self.cancel_pending()
+            if hasattr(self.llm, 'mode'):
+                self.llm.mode = self.modes.mode
+            return mode_reply
+        # A pending computer or code approval consumes the next turn. No
+        # unrelated memory command can accidentally leave the approval live.
+        if self.modes.mode == "work":
+            if self.action_dialogue.pending is not None:
+                return self.action_dialogue.respond(phrase)
+            if self.code_dialogue.pending:
+                return self.code_dialogue.respond(phrase)
+        if self.dialogue.has_pending:
+            return self.dialogue.respond_local(phrase) or "Ожидающее уточнение отменено."
+        local_reply = self.dialogue.respond_local(phrase)
+        if local_reply is not None:
+            return local_reply
+        if IDENTITY_QUESTION.fullmatch(phrase):
             return IDENTITY_ANSWER
-        if (self.action_dialogue.pending is None and not self.code_dialogue.pending
-                and MODEL_QUESTION.fullmatch(phrase)):
+        if MODEL_QUESTION.fullmatch(phrase):
             selected_model = getattr(self.llm, "model", None)
             if not isinstance(selected_model, str) or not selected_model.strip():
                 return "Точная модель не указана в текущей конфигурации JARVIS."
             mode = "на процессоре" if getattr(self.llm, "cpu_only", False) else "через Ollama"
             return "Сейчас для ответов выбрана " + selected_model + ", " + mode + "."
-        mode_reply = self.modes.switch(phrase)
-        if mode_reply is not None:
-            if hasattr(self.llm, 'mode'):
-                self.llm.mode = self.modes.mode
-            if self.modes.mode == 'chat':
-                self.action_dialogue.close()
-                self.code_dialogue.close()
-            return mode_reply
-        # SQLite is authoritative for project inventory, including chat mode.
-        if PROJECT_LIST.fullmatch(phrase):
-            projects = self.dialogue.projects.list()
-            if not projects:
-                return "Незавершённых проектов в моей локальной памяти пока нет."
-            return "Незавершённые проекты:\n" + "\n".join(
-                f"{i}. {p['name']}. Следующий шаг: {p['next_step'] or 'не определён'}."
-                for i, p in enumerate(projects, 1)
-            )
-        if self.modes.mode == 'chat':
-            try:
-                reply = (self.conversation_core.ask(phrase) if self.conversation_core is not None
-                         else self.llm.ask(phrase))
-            except RuntimeError as exc:
-                return str(exc)
-            if reply:
-                self.conversations.append_exchange(phrase, reply)
-            return reply
-        action_reply = self.action_dialogue.respond(phrase)
-        if action_reply is not None:
-            self.code_dialogue.close()
-            return action_reply
-        code_reply = self.code_dialogue.respond(phrase)
-        if code_reply is not None:
-            return code_reply
+        if self.modes.mode == "work":
+            action_reply = self.action_dialogue.respond(phrase)
+            if action_reply is not None:
+                return action_reply
+            code_reply = self.code_dialogue.respond(phrase)
+            if code_reply is not None:
+                return code_reply
         match = FACT_SAVE.fullmatch(phrase)
         if match:
             project, fact = match.groups()
@@ -163,32 +154,28 @@ class Assistant:
                 ("Вы: " if item["role"] == "user" else "JARVIS: ")
                 + item["content"][:350] for item in found
             )
-        answer = self.dialogue.respond(phrase)
-        if answer.startswith("Пока не умею"):
-            try:
-                reply = self.llm.ask(phrase)
-            except RuntimeError as exc:
-                return str(exc)
-            if reply:
-                self.conversations.append_exchange(phrase, reply)
-            return reply
-        return answer
+        try:
+            reply = (self.conversation_core.ask(phrase)
+                     if self.modes.mode == "chat" and self.conversation_core is not None
+                     else self.llm.ask(phrase))
+        except RuntimeError as exc:
+            return str(exc)
+        if reply:
+            self.conversations.append_exchange(phrase, reply)
+        return reply
 
     def clear_conversation(self):
         self.conversations.clear()
         self.dialogue.conversation.clear()
         self.dialogue.session.clear()
-        self.dialogue.pending_project_id = None
-        self.action_dialogue.close()
-        self.code_dialogue.close()
+        self.cancel_pending()
         if self.conversation_core is not None:
             self.conversation_core.clear_all()
         if hasattr(self.llm, "clear_history"):
             self.llm.clear_history()
 
     def close(self):
-        self.action_dialogue.close()
-        self.code_dialogue.close()
+        self.cancel_pending()
         self.action_audit.close()
         self.facts.close()
         self.conversations.close()

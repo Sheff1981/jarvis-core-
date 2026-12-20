@@ -71,7 +71,7 @@ class PiperSpeakerTests(unittest.TestCase):
              patch.dict(sys.modules, {"winsound": playback}):
             self.assertTrue(speaker.say(long_phrase))
         args, kwargs = recorded[0]
-        self.assertEqual(kwargs["input"], (long_phrase + "\n").encode("utf-8"))
+        self.assertEqual(kwargs["input"], (long_phrase.strip() + "\n").encode("utf-8"))
         self.assertEqual(args[args.index("--length_scale") + 1], "1.16")
         self.assertEqual(args[args.index("--sentence_silence") + 1], "0.35")
 

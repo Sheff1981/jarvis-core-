@@ -15,8 +15,15 @@ class FakeInput:
         self.phrases = phrases
 
     def listen(self, callback, stop_event, should_listen):
+        # Simulate successive utterances, not a simultaneous burst of speech
+        # while JARVIS is speaking (which must be discarded).
         for phrase in self.phrases:
+            if stop_event.is_set():
+                break
             callback(phrase)
+            stop_event.wait(0.08)
+            if not should_listen():
+                stop_event.wait(0.08)
 
 
 class FakeAssistant:
@@ -334,7 +341,11 @@ class VoiceWakeIntegrationTests(unittest.TestCase):
             def listen(self, callback, stop_event, should_listen):
                 self.callback = callback
                 callback("джарвис")
-                callback("спи")
+                stop_event.wait(0.08)
+                while not stop_event.is_set() and not should_listen():
+                    stop_event.wait(0.005)
+                if not stop_event.is_set():
+                    callback("спи")
 
         assistant = FakeAssistant()
         input_device = FeedbackInput()

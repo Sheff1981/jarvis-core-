@@ -1,9 +1,11 @@
 """Regression tests for guarded source evolution."""
 from pathlib import Path
+import hashlib
 import tempfile
 import unittest
 from unittest import mock
 from jarvis.self_improvement import SelfImprovement
+from jarvis.owner_policy import OwnerPolicy
 
 
 class SelfImprovementTests(unittest.TestCase):

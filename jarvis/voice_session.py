@@ -65,6 +65,9 @@ class VoiceSession:
                     now = self.clock()
                     if self.require_wake and self.active and now >= self.active_until:
                         self.active = False
+                        cancel = getattr(self.assistant, "cancel_pending", None)
+                        if callable(cancel):
+                            cancel()
                     if not self.active and not activated:
                         continue
                     if activated:
@@ -72,6 +75,7 @@ class VoiceSession:
                         # Keep the exact named greeting for Assistant.
                         greeting = " ".join(value.casefold().replace(",", " ").split()).strip(" .!?:;")
                         value = ("привет джарвис" if greeting == "привет джарвис"
+                                 else "" if greeting in ("джарвис", "джервис", "jarvis")
                                  else command)
                     if self.require_wake:
                         self.active_until = now + self.idle_seconds
@@ -84,7 +88,11 @@ class VoiceSession:
                         self.busy_event.set()
                         try:
                             if sleeping:
-                                self.assistant.action_dialogue.close()
+                                cancel = getattr(self.assistant, "cancel_pending", None)
+                                if callable(cancel):
+                                    cancel()
+                                else:
+                                    self.assistant.action_dialogue.close()
                             on_event("answer", "Перехожу в режим ожидания." if sleeping
                                      else "Слушаю.")
                         except Exception:
@@ -118,7 +126,8 @@ class VoiceSession:
                         self.last_timings = {"assistant_ms": assistant_ms,
                                              "llm_used": bool(getattr(llm, "last_metrics", None))}
                         on_event("answer", answer)
-                        if answer == "Останавливаюсь.":
+                        if (answer == "Останавливаюсь." or
+                                value.casefold().rstrip("?.! ") in ("стоп", "выход")):
                             self.stop_event.set()
                     except Exception as exc:
                         try:
@@ -146,3 +155,6 @@ class VoiceSession:
         finally:
             self.stop_event.set()
             microphone.join(timeout=2)
+            cancel = getattr(self.assistant, "cancel_pending", None)
+            if callable(cancel):
+                cancel()

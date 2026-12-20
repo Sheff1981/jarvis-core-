@@ -1,5 +1,6 @@
 """Local project tracker for JARVIS. No network access or paid API."""
 import sqlite3
+from contextlib import closing
 import json
 from pathlib import Path
 import uuid
@@ -45,7 +46,39 @@ class Projects:
                 CHECK(status IN ('queued','accepted','rejected')),
             created_at TEXT NOT NULL
         )""")
+        self.connection.execute("""CREATE TABLE IF NOT EXISTS project_selection (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            project_id TEXT REFERENCES projects(id)
+        )""")
         self.connection.commit()
+
+    def active_project(self):
+        """Recover the explicit selection, never guess between several projects."""
+        with self.connection:
+            row = self.connection.execute(
+                "SELECT project_id FROM project_selection WHERE singleton=1").fetchone()
+            available = self.list()
+            if row is None:
+                if len(available) != 1:
+                    return None
+                self.connection.execute(
+                    "INSERT OR IGNORE INTO project_selection VALUES (1,?)",
+                    (available[0]["id"],))
+                row = self.connection.execute(
+                    "SELECT project_id FROM project_selection WHERE singleton=1").fetchone()
+            return next((p for p in available if p["id"] == row[0]), None)
+
+    def select_project(self, project_id):
+        """Select an unfinished project after the caller has confirmed the choice."""
+        with self.connection:
+            if self.connection.execute(
+                    "SELECT 1 FROM projects WHERE id=? AND status!='done'",
+                    (project_id,)).fetchone() is None:
+                raise KeyError("Unfinished project not found")
+            self.connection.execute(
+                "INSERT INTO project_selection VALUES (1,?) "
+                "ON CONFLICT(singleton) DO UPDATE SET project_id=excluded.project_id",
+                (project_id,))
 
     def add(self, name, next_step=""):
         name = name.strip()
@@ -81,6 +114,9 @@ class Projects:
         self.connection.execute(
             "UPDATE projects SET next_step=?, status=?, updated_at=? WHERE id=?",
             (new_step, new_status, datetime.now(timezone.utc).isoformat(), project_id))
+        if new_status == "done":
+            self.connection.execute("UPDATE project_selection SET project_id=NULL WHERE project_id=?",
+                                    (project_id,))
         self.connection.commit()
 
     def checkpoint(self, project_id, *, stage, task, status, last_action="",
@@ -208,6 +244,8 @@ class Projects:
                                     (project_id,))
             self.connection.execute("DELETE FROM project_ideas WHERE project_id=?",
                                     (project_id,))
+            self.connection.execute("UPDATE project_selection SET project_id=NULL WHERE project_id=?",
+                                    (project_id,))
             self.connection.execute("DELETE FROM projects WHERE id=?", (project_id,))
 
     def backup(self, destination):
@@ -218,7 +256,7 @@ class Projects:
             raise ValueError("Backup destination must differ from source")
         if not target.parent.is_dir() or target.exists():
             raise ValueError("Backup destination must be a new file in an existing directory")
-        with sqlite3.connect(str(target)) as backup_db:
+        with closing(sqlite3.connect(str(target))) as backup_db:
             self.connection.backup(backup_db)
             result = backup_db.execute("PRAGMA integrity_check").fetchone()[0]
             if result != "ok":
@@ -237,14 +275,14 @@ class Projects:
         if not target.parent.is_dir() or target.exists():
             raise ValueError("Restore destination must be a new file in an existing directory")
         try:
-            with sqlite3.connect(str(source_path)) as source_db:
+            with closing(sqlite3.connect(source_path.resolve().as_uri() + "?mode=ro", uri=True)) as source_db:
                 if source_db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                     raise sqlite3.DatabaseError("Backup integrity check failed")
                 tables = {row[0] for row in source_db.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'")}
                 if "projects" not in tables:
                     raise sqlite3.DatabaseError("Backup is not a JARVIS projects database")
-                with sqlite3.connect(str(target)) as target_db:
+                with closing(sqlite3.connect(str(target))) as target_db:
                     source_db.backup(target_db)
                     if target_db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                         raise sqlite3.DatabaseError("Restored database integrity check failed")
