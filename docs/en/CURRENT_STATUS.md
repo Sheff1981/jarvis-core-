@@ -1,3 +1,24 @@
+# Current checkpoint — 2026-12-20, 08:54 MSK
+This entry supersedes the older historical snapshots below.
+
+- All three original PDFs dated 2026-10-16 were checked (Master Roadmap, Engineering Specification, JARVIS-NNC-SPEC-002). The unaccepted active stage remains N0 / Master 1. Previously approved software preparation includes Memory Core routing fixes (Master 2 / Engineering 03); no formal N1/N2 transition or hardware acceptance is claimed.
+- Starting HEAD: `99d59e15bba57202e18c47e899a9ad7d8c0dc59a`. Previous CI #1478 was green, but its Ubuntu log ran only 194 tests: the `tests/` directory was not discovered. Earlier claims of full software memory verification are superseded.
+- Software commit: `b61ce67d4b5d94d9fe14ed6a020b9ebecf32d551`; Windows CI fix: `647151b1d2e0fb401d0b8eb6ad80fbbfe6183705`. `main` unchanged.
+- Single local Assistant → Dialogue → Projects route in both modes, including the voice coordinator; facts/archive remain in existing stores. Checkpoints, decisions and ideas are not sent to the model. Fixed command regexes. Selected project persists in a small new `project_selection` table in the same SQLite database; previous tables remain unchanged. A sole legacy project is selected on first use; multiple projects require explicit selection confirmation. Updating another project does not switch the active task.
+- Delete/switch confirmations are single-use and revoked on interruption, mode change, history clear, stop/sleep or restart. Export excludes the private journal; a full SQLite snapshot includes all tables and must remain local. Backup/restore tested on temporary databases, not on the laptop.
+- Automated tests: local 535/535 on Python 3.12; initial CI #1480: Ubuntu 535/535, Windows 18 errors (17 cp1252 encoding, one unclosed SQLite fixture connection). Fixed without excluding tests: UTF-8 in CI, explicit SQLite close. GitHub Actions #1482 (run 50588145956): Windows and Ubuntu succeeded, 535 tests each; job logs verified.
+- Unverified: physical microphone, Vosk/Piper/Ollama, Voice ID, CPU/RAM measurements and manual Windows 10 restore. VPS unpaid, real N1/server synchronization unverified; no spending or deployment. Native weights/runtime are not trained/accepted; the closed Neural Core architectural contour was not expanded.
+- Single next action: prepare offline non-destructive N1 server audit verification (inventory/configuration and protocol on test data), without payment, SSH or deployment. Preparation only, not a stage transition. Hardware N0 remains blocked until the owner says “Выгружаем”.
+
+## Local memory commands
+- `переключись на проект JARVIS` → `подтверждаю проект JARVIS`.
+- `контрольная точка: stage; task; running; next step; blockers; last action; evidence source` (last three fields optional; statuses planned/running/blocked/done).
+- `на чём остановились`, `отложи идею ...`, `запиши решение ...`, `список идей`, `экспорт проекта JARVIS`.
+- `удали проект JARVIS` requires an exact second confirmation. Do not test this on live data.
+- Commands were checked with synthetic text turns; real Russian speech recognition still requires N0.
+
+---
+
 # JARVIS CORE — current stopping point
 Checked: 2026-10-16. Time not recorded. Status: IN PROGRESS.
 

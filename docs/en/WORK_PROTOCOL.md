@@ -18,3 +18,6 @@ Collecting data and dictionaries is not model-weight training. LoRA/QLoRA is a l
 
 ## Deployment method (owner decision, 2026-10-16)
 Do not build a JARVIS EXE installer. Install, update, run and diagnose JARVIS via PowerShell, using the existing GitHub repository as the source. Required third-party executables (such as piper.exe) remain allowed; this does not authorize a JARVIS EXE installer. Back up before updating and preserve rollback. Test directory: D:\\JARVIS-test. Do not issue installation commands until the owner says “Выгружаем”.
+
+## Full automated test coverage (2026-12-20)
+`python -m unittest discover -v` must include both root tests and the `tests/` package (including its `__init__.py`). Verify actual test counts in both job logs, not just the green status; current reference count is 535. Explain any decrease. CI uses UTF-8 for Russian-language output (PYTHONUTF8=1, PYTHONIOENCODING=utf-8). Never disable tests for a green badge. When the VPS is unpaid/unavailable, explicitly approved offline preparation using fixtures is allowed; do not treat it as a live audit/deployment or initiate spending.
