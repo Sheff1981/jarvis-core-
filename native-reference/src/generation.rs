@@ -242,9 +242,12 @@ mod tests{
 }
 
 /// Cached autoregressive decoding with the same sampling and stop contract.
-pub fn generate_incremental(
+pub fn generate_incremental(model:&LanguageModel<'_>,backend:&dyn Backend,prompt:&[usize],config:GenerationConfig<'_>,cancelled:&AtomicBool)->Result<Generation,Error>{
+    generate_incremental_with(model,backend,prompt,config,cancelled,|_|Ok(()))
+}
+fn generate_incremental_with(
     model:&LanguageModel<'_>,backend:&dyn Backend,prompt:&[usize],config:GenerationConfig<'_>,
-    cancelled:&AtomicBool,
+    cancelled:&AtomicBool,mut emit:impl FnMut(usize)->Result<(),Error>,
 )->Result<Generation,Error>{
     validate_sampling(config.sampling)?;
     let vocab=model.vocab_size();
@@ -283,6 +286,7 @@ pub fn generate_incremental(
         let left=session.as_ref().ok_or(Error::Shape)?.scratch_budget().checked_sub(logits.shape().bytes(4)?).ok_or(Error::Budget)?;
         let id=choose(scores,config.sampling,config.forbidden,&mut rng,left)?;
         tokens.push(id);
+        emit(id)?;
         if config.eos==Some(id){break StopReason::Eos;}
     };
     Ok(Generation{tokens,prompt_len:prompt.len(),stop})
@@ -311,5 +315,63 @@ mod incremental_tests{
             assert_eq!(generate_incremental(&m,&CpuReference,&[0],cfg,&c).unwrap().stop,StopReason::Cancelled);
             c.store(false,Ordering::Relaxed);
         }
+    }
+}
+
+#[derive(Default)]
+struct Utf8Stream { pending:[u8;4], len:usize }
+impl Utf8Stream {
+    fn push(&mut self,bytes:&[u8],emit:&mut impl FnMut(&str)->Result<(),Error>)->Result<(),Error>{
+        for &byte in bytes {
+            if self.len==4{return Err(Error::Shape);}
+            self.pending[self.len]=byte;self.len+=1;
+            match std::str::from_utf8(&self.pending[..self.len]){
+                Ok(text)=>{emit(text)?;self.len=0;}
+                Err(e) if e.error_len().is_none()=>{},
+                Err(_)=>return Err(Error::Shape),
+            }
+        }
+        Ok(())
+    }
+}
+/// Emits complete UTF-8 scalars only. Invalid UTF-8 is an error.
+/// At a token/context limit an incomplete final scalar is reported separately.
+/// Already emitted text cannot be rolled back on error.
+pub fn stream_text(model:&LanguageModel<'_>,backend:&dyn Backend,tokenizer:&ByteBpe,prompt:&str,
+    config:TextConfig,cancelled:&AtomicBool,mut emit:impl FnMut(&str)->Result<(),Error>
+)->Result<(Generation,usize),Error>{
+    if model.vocab_size()!=tokenizer.vocab_size(){return Err(Error::Shape);}
+    let mut ids=tokenizer.encode(prompt,model.max_context()-1)?;
+    ids.try_reserve_exact(1).map_err(|_|Error::Budget)?;ids.insert(0,BOS);
+    let prompt_bytes=ids.capacity().checked_mul(size_of::<usize>()).ok_or(Error::Budget)?;
+    // Reserve the maximum per-token decode allocation separately from model scratch.
+    let budget=config.budget.checked_sub(prompt_bytes).and_then(|b|b.checked_sub(config.max_output_bytes)).ok_or(Error::Budget)?;
+    let mut utf8=Utf8Stream::default();let mut used=0usize;
+    let generation=generate_incremental_with(model,backend,&ids,GenerationConfig{
+        sampling:config.sampling,max_new_tokens:config.max_new_tokens,eos:Some(EOS),
+        forbidden:&[BOS,SYSTEM,USER,ASSISTANT,TOOL,PAD],budget,
+    },cancelled,|id|{
+        if id==EOS{return Ok(());}
+        let bytes=tokenizer.decode_bytes(&[id],config.max_output_bytes-used)?;
+        used=used.checked_add(bytes.len()).filter(|&n|n<=config.max_output_bytes).ok_or(Error::Budget)?;
+        utf8.push(&bytes,&mut emit)
+    })?;
+    Ok((generation,utf8.len))
+}
+#[cfg(test)]
+mod stream_tests{
+    use super::*;
+    #[test]fn split_unicode(){
+        let mut s=Utf8Stream::default();let mut out=String::new();
+        for b in "Привет 🌍".bytes(){s.push(&[b],&mut |x|{out.push_str(x);Ok(())}).unwrap();}
+        assert_eq!(out,"Привет 🌍");assert_eq!(s.len,0);
+    }
+    #[test]fn incomplete_and_invalid(){
+        let mut s=Utf8Stream::default();
+        s.push(&[0xd0],&mut |_|panic!("partial scalar")).unwrap();assert_eq!(s.len,1);
+        assert!(s.push(&[0x20],&mut |_|Ok(())).is_err());
+    }
+    #[test]fn callback_error(){
+        assert!(matches!(Utf8Stream::default().push(b"A",&mut |_|Err(Error::Budget)),Err(Error::Budget)));
     }
 }
