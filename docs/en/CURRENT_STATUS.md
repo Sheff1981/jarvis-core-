@@ -1,3 +1,15 @@
+# 2026-12-25, 13:53 MSK — N3, dataset preparation v0.3.2
+
+Reconciled the three October 16 PDFs, v0.3.1 archive and branch at a698353289daf3cdac1138d5491710f7586641f8 (CI #1522, 601 tests per OS). Logs lagged math commits and separate experiments. The 1B source archive includes structural checks only. No 1B weights.
+
+Commit f836ed6a2fb3554f4f1e9e7d9b67f4773a4fe83d adds jarvis/{native_tokenizer,native_dataset,science_curriculum}.py and tests/test_native_dataset.py. Ported v0.3.1 native BPE with merge validation. Input is a verified Dataset Factory export with a trusted SHA. Two Python course builds matched byte for byte. Of 20 examples only 16 were used to fit BPE, 2 reserved for validation and 2 for testing. All 20 round-tripped, maximum 153 tokens. Pilot vocabulary 1024, SHA-256 d77d8bbdeb5f0282a82f2d963005e7c067d042e56de4170f93815c07e441ca4c.
+
+Separate RU/EN preview contains 400 records with one template per topic across 10 topics. Whole families split 320/40/40. Excluded from training. No normalized exact matches with 10 private Python prompts. Semantic independence unproven. Both datasets kept outside Git. Local 607 tests. CI #1524 passed with 607 tests each on Windows and Ubuntu.
+
+No weight training, N0 and N3 remain open. Laptop and VPS untouched. Roll back by reverting the code commit, keeping the original export. Next action — review content and rights of bilingual exercises before admission.
+
+---
+
 # Checkpoint — 2026-12-25, 11:29 MSK
 
 - Reconciled the three PDFs dated 2026-10-16 and HEAD `9bea06e7df320b5fbbee57f4305e8dae13af460a`; CI #1508 success, Windows/Ubuntu 585 tests each. All 277 existing Python files in local snapshot matched source HEAD git blob SHAs. The architecture proposal is not acceptance.

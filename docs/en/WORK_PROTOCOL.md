@@ -39,3 +39,7 @@ Regression reference: 585 tests. Permission is pinned to exact course only; temp
 
 ## Mathematics Core / N4 (2026-12-25)
 Regression reference: 594 tests. Calculator testing is not model training. Never promote a candidate without independent improvement; do not publish private weights or treat CRC verification as tensor recovery.
+
+
+## N3 v0.3.2 — 2026-12-25
+Regression reference 607 tests. Rebuild in isolation with python -m jarvis.native_dataset SOURCE TRUSTED_SHA NEW_DIR. Verify current grants including revocations and source manifest SHA. Fit BPE on train only, pilot training text capped at 256 KiB. Explicitly set vocab_size=4096 in Jarvis1B. User, assistant, end and padding use IDs 4092–4095. Exclude unused IDs from generation. answer_start is zero-based before label shifting. Export is reversible and private. Preview exercises have no automatic authorization.
