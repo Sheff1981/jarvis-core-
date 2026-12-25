@@ -231,3 +231,54 @@ mod import_tests{
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[derive(Debug,Default,PartialEq,Eq)]
+pub struct ImportStats {pub accepted:u64,pub duplicates:u64,pub empty:u64,pub failed:u64,pub accepted_bytes:u64}
+/// Import explicitly catalogued local files, in caller-supplied order.
+/// Fail fast on storage/import errors; report unreadable source files individually.
+pub fn import_batch(
+    corpus:&mut DiskCorpus,metadata_root:&std::path::Path,
+    entries:impl IntoIterator<Item=(std::path::PathBuf,Provenance)>,
+    max_entries:usize,mut report:impl FnMut(&std::path::Path,&str)->io::Result<()>
+)->io::Result<ImportStats>{
+    let mut stats=ImportStats::default();
+    for (i,(path,provenance)) in entries.into_iter().enumerate(){
+        if i>=max_entries{return Err(io::Error::other("Batch entry limit exceeded"));}
+        let file=match std::fs::symlink_metadata(&path).and_then(|m|{
+            if !m.is_file(){return Err(io::Error::other("Source is not a regular file"));}
+            std::fs::File::open(&path)
+        }){
+            Ok(f)=>f,Err(e)=>{stats.failed+=1;report(&path,&format!("SOURCE_ERROR: {e}"))?;continue;}
+        };
+        match import_text(corpus,metadata_root,file,provenance){
+            Ok(Admission::Accepted(s))=>{
+                stats.accepted+=1;
+                stats.accepted_bytes=stats.accepted_bytes.checked_add(s.len() as u64).ok_or_else(||io::Error::other("Statistics overflow"))?;
+                report(&path,"ACCEPTED")?;
+            }
+            Ok(Admission::Duplicate)=>{stats.duplicates+=1;report(&path,"DUPLICATE")?;}
+            Ok(Admission::Empty)=>{stats.empty+=1;report(&path,"EMPTY")?;}
+            Err(e)=>{report(&path,&format!("IMPORT_ERROR: {e}"))?;return Err(e);}
+        }
+    }
+    Ok(stats)
+}
+#[cfg(test)]
+mod batch_tests{
+    use super::*;
+    #[test] fn batch_statistics(){
+        let root=std::env::temp_dir().join(format!("jarvis-batch-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut corpus=DiskCorpus::open(&root.join("docs"),1024,10).unwrap();
+        let p=Provenance{source:"local:test".into(),author:"Author".into(),license:"CC0-1.0".into(),language:"ru".into(),discipline:"science".into()};
+        let mut entries=Vec::new();
+        for (name,content) in [("a","Наука"),("b"," НАУКА "),("c"," ")]{
+            let path=root.join(name);std::fs::write(&path,content).unwrap();entries.push((path,p.clone()));
+        }
+        entries.push((root.join("missing"),p));
+        let mut log=Vec::new();
+        let stats=import_batch(&mut corpus,&root.join("meta"),entries,4,|_,s|{log.push(s.to_owned());Ok(())}).unwrap();
+        assert_eq!(stats,ImportStats{accepted:1,duplicates:1,empty:1,failed:1,accepted_bytes:10});
+        assert_eq!(log.len(),4);assert_eq!(corpus.len().unwrap(),1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
