@@ -501,7 +501,7 @@ fn dialogue_resume(input:&std::path::Path,corpus:&std::path::Path,output:&std::p
     let new=read_dialogue_corpus(corpus)?;
     let new=new.lines().map(|line|line.split_once('\t').map(|(q,a)|format!("{}\t{}",q.split_whitespace().collect::<Vec<_>>().join(" "),a.trim())).ok_or_else(||io::Error::other("Expected TSV"))).collect::<io::Result<Vec<_>>>()?.join("\n");
     let combined=format!("{}\n{}",old.trim_end(),new);
-    dialogue_corpus_check(&combined,&format!("{}\n{}",validation.trim_end(),test.trim_end()),128)?;
+    dialogue_corpus_check(&combined,&format!("{}\n{}",validation.trim_end(),test.trim_end()),4096)?;
     let encode=|data:&str|->io::Result<Vec<(Vec<usize>,Vec<Option<usize>>)>>{
         data.lines().map(|line|{let (q,a)=line.split_once('\t').ok_or_else(||io::Error::other("Expected TSV"))?;bpe_instruction(&tok,q,a,128).map_err(err)}).collect()
     };
@@ -547,13 +547,14 @@ fn dialogue_resume(input:&std::path::Path,corpus:&std::path::Path,output:&std::p
 
 
 fn knowledge_validate(path:&std::path::Path)->io::Result<(String,bool)>{
+    benchmark_validate(path,"Knowledge",include_str!("../../corpora/knowledge-ru-v1/train.tsv"),include_str!("../../corpora/knowledge-ru-v1/test.tsv"))
+}
+fn benchmark_validate(path:&std::path::Path,label:&str,train:&str,test:&str)->io::Result<(String,bool)>{
     use jarvis_native_reference::{generation::{generate_incremental,GenerationConfig},tokenizer::EOS};
-    let train=include_str!("../../corpora/knowledge-ru-v1/train.tsv");
-    let test=include_str!("../../corpora/knowledge-ru-v1/test.tsv");
-    dialogue_corpus_check(train,test,128)?;
+    dialogue_corpus_check(train,test,4096)?;
     let (tok,t)=load_dialogue_bundle(path)?;
     let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
-    let mut report=format!("Knowledge benchmark v1; checkpoint steps: {}\n",t.steps());
+    let mut report=format!("{label} benchmark v1; checkpoint steps: {}\n",t.steps());
     let mut correct=0;let mut total=0;let mut valid=0;let mut ended=0;
     for line in test.lines(){
         let (q,a)=line.split_once('\t').ok_or_else(||io::Error::other("Expected TSV"))?;
@@ -574,7 +575,7 @@ fn knowledge_validate(path:&std::path::Path)->io::Result<(String,bool)>{
 #[cfg(test)]
 #[test]
 fn knowledge_split_is_disjoint(){
-    assert_eq!(dialogue_corpus_check(include_str!("../../corpora/knowledge-ru-v1/train.tsv"),include_str!("../../corpora/knowledge-ru-v1/test.tsv"),128).unwrap(),(22,8));
+    assert_eq!(dialogue_corpus_check(include_str!("../../corpora/knowledge-ru-v1/train.tsv"),include_str!("../../corpora/knowledge-ru-v1/test.tsv"),4096).unwrap(),(22,8));
 }
 
 fn dialogue_answer(tok:&ByteBpe,t:&jarvis_native_reference::training::FullModelTrainer,q:&str)->io::Result<String>{
@@ -644,10 +645,11 @@ fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     let bundle=if args.len()==2 && args[0]=="dialogue-serve"{Some(load_dialogue_bundle(std::path::Path::new(&args[1]))?)}else{None};
     if !args.is_empty() && bundle.is_none(){
-        if args.len()==2 && args[0]=="knowledge-validate"{
-            let (report,passed)=knowledge_validate(std::path::Path::new(&args[1]))?;
+        if args.len()==2 && (args[0]=="knowledge-validate" || args[0]=="reasoning-validate"){
+            let path=std::path::Path::new(&args[1]);
+            let (report,passed)=if args[0]=="knowledge-validate"{knowledge_validate(path)?}else{benchmark_validate(path,"Reasoning",include_str!("../../corpora/reasoning-ru-v1/train.tsv"),include_str!("../../corpora/reasoning-ru-v1/test.tsv"))?};
             println!("{report}");
-            if !passed{return Err(io::Error::other("Knowledge exact-match gate failed"));}
+            if !passed{return Err(io::Error::other("Benchmark exact-match gate failed"));}
             return Ok(());
         }
         if args.len()==5 && args[0]=="dialogue-resume"{
@@ -856,3 +858,8 @@ fn browser_epoch_bounds(){
 #[cfg(test)]
 #[test]
 fn chat_requires_loaded_model(){assert_eq!(chat_route("GET /api/chat/6869 HTTP/1.1",None).0,"503 Service Unavailable");assert_eq!(chat_route("GET / HTTP/1.1",None).0,"200 OK");}
+
+#[test]
+fn reasoning_split_is_disjoint(){
+    assert_eq!(dialogue_corpus_check(include_str!("../../corpora/reasoning-ru-v1/train.tsv"),include_str!("../../corpora/reasoning-ru-v1/test.tsv"),4096).unwrap(),(24,9));
+}
