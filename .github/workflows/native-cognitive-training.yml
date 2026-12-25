@@ -33,20 +33,24 @@ jobs:
           git rev-parse HEAD > training-output/source-commit.txt
           rustc --version > training-output/rust-version.txt
           printf '%s\n' "$EPOCHS" > training-output/epochs.txt
+      - name: Generate offline dependency lock
+        run: |
+          cargo generate-lockfile --offline --manifest-path native-reference/Cargo.toml
+          cp native-reference/Cargo.lock training-output/Cargo.lock
       - name: Build native engine
-        run: cargo build --release --locked --manifest-path native-reference/Cargo.toml --bin jarvis-lab
+        run: cargo build --release --locked --offline --manifest-path native-reference/Cargo.toml --bin jarvis-lab
       - name: Train
         shell: bash
         run: |
           set -o pipefail
-          cargo run --release --locked --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- cognitive-save "$EPOCHS" training-output/jarvis-cognitive.jrv 2>&1 | tee training-output/training.log
+          cargo run --release --locked --offline --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- cognitive-save "$EPOCHS" training-output/jarvis-cognitive.jrv 2>&1 | tee training-output/training.log
           test -s training-output/jarvis-cognitive.jrv
           (cd training-output && sha256sum jarvis-cognitive.jrv > SHA256SUMS)
       - name: Evaluate
         shell: bash
         run: |
           set +e
-          cargo run --release --locked --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- cognitive-validate training-output/jarvis-cognitive.jrv > training-output/evaluation.log 2>&1
+          cargo run --release --locked --offline --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- cognitive-validate training-output/jarvis-cognitive.jrv > training-output/evaluation.log 2>&1
           result=$?
           cat training-output/evaluation.log
           echo "$result" > training-output/evaluation-exit-code.txt
