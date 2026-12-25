@@ -63,6 +63,18 @@ fn resume_training(input:&std::path::Path,output:&std::path::Path)->io::Result<S
     }
     Ok(format!("PASS: resumed checkpoint; steps {} -> {}; loss {:.6} -> {:.6}",start,restored.steps(),before,after))
 }
+fn trained_generate(path:&std::path::Path,prompt:&str)->io::Result<String>{
+    use jarvis_native_reference::{training::FullModelTrainer,generation::generate_text};
+    const B:usize=8*1024*1024;
+    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    if prompt.len()>64{return Err(io::Error::other("Prompt too long"));}
+    let trainer=FullModelTrainer::load_checkpoint(path,B,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    let tok=ByteBpe::new(&[]).map_err(err)?;
+    let result=trainer.with_model(|model|generate_text(model,&CpuReference,&tok,prompt,
+        TextConfig{sampling:Sampling{temperature:0.,top_k:0,top_p:1.,seed:42},max_new_tokens:8,budget:B,max_output_bytes:64},
+        &AtomicBool::new(false))).map_err(err)?;
+    Ok(format!("PASS: checkpoint inference\nTraining steps: {}\nTokens: {:?}\nText (lossy): {:?}",trainer.steps(),result.generation.generated(),String::from_utf8_lossy(&result.bytes)))
+}
 fn route(line:&str)->(&'static str,&'static str,String){
     if let Some(hex)=line.strip_prefix("GET /api/generate/").and_then(|s|s.strip_suffix(" HTTP/1.1")){return match experiment(hex){Ok(s)=>("200 OK","text/plain; charset=utf-8",s),Err(e)=>("400 Bad Request","text/plain; charset=utf-8",e)};}
     match line{
@@ -95,8 +107,12 @@ fn serve(mut s:TcpStream)->io::Result<()>{
 fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     if !args.is_empty(){
+        if args.len()==3 && args[0]=="generate-trained"{
+            let prompt=args[2].to_str().ok_or_else(||io::Error::other("Invalid UTF-8 prompt"))?;
+            println!("{}",trained_generate(std::path::Path::new(&args[1]),prompt)?);return Ok(());
+        }
         if args.len()==3 && args[0]=="train-resume"{println!("{}",resume_training(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?);return Ok(()); }
-        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [train-save PATH | train-resume INPUT OUTPUT]"));}
+        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT]"));}
         let report=training_experiment(Some(std::path::Path::new(&args[1]))).map_err(|e|io::Error::other(format!("{e:?}")))?;
         println!("{report}");return Ok(());
     }
@@ -121,6 +137,10 @@ mod tests{
         let next=dir.join("resumed.jrv");
         let resumed=resume_training(&path,&next).unwrap();
         assert!(resumed.contains("steps 12 -> 24"));
+        let generated=trained_generate(&next,"A").unwrap();
+        assert!(generated.contains("Training steps: 24"));
+        assert_eq!(generated,trained_generate(&next,"A").unwrap());
+        assert!(trained_generate(&dir.join("missing.jrv"),"A").is_err());
         assert_eq!(std::fs::read(&path).unwrap(),original);
         assert!(resume_training(&path,&next).is_err());
         let duplicate=training_experiment(Some(&path));
