@@ -102,3 +102,45 @@ mod persistence_tests{
     #[test]fn failed_write_preserves_previous(){let d=Dir::new();let p=d.0.join("model");fs::write(&p,b"old").unwrap();assert!(atomic_save(&p,|f|{f.write_all(b"partial")?;Err(invalid())}).is_err());assert_eq!(fs::read(&p).unwrap(),b"old");assert_eq!(fs::read_dir(&d.0).unwrap().count(),1);}
     #[test]fn initialized_file_roundtrip(){let d=Dir::new();let p=d.0.join("model");let mut r=Registry::new(64);r.register("a",&[5],DType::F32).unwrap();save_initialized_file(&p,&r,8,42,|_|Init::One).unwrap();let mut n=0;load(&mut fs::File::open(p).unwrap(),&r,8,|_,_,v|{assert!(v.iter().all(|&x|x==1.));n+=v.len();Ok(())}).unwrap();assert_eq!(n,5);}
 }
+
+/// Materialize the registered decoder with the versioned initialization policy.
+/// Validate every role before opening the temporary checkpoint.
+pub fn materialize_decoder(path:&std::path::Path,reg:&Registry,budget:u64,seed:u64)->io::Result<()>{
+    if reg.iter().next().is_none(){return Err(invalid());}
+    let mut policies=std::collections::BTreeMap::new();
+    for (name,p) in reg.iter(){
+        policies.insert(name,initializer::decoder_policy(name,p).map_err(|_|invalid())?);
+    }
+    save_initialized_file(path,reg,budget,seed,|name|policies[name])
+}
+/// Verify every shard and registry entry without retaining the model.
+pub fn verify_decoder_file(path:&std::path::Path,reg:&Registry,budget:u64)->io::Result<()>{
+    let mut reader=io::BufReader::new(std::fs::File::open(path)?);
+    load(&mut reader,reg,budget,|_,_,_|Ok(()))
+}
+#[cfg(test)]
+mod materialization_tests{
+    use super::*;
+    #[test]fn policy_roundtrip(){
+        let dir=std::env::temp_dir().join(format!("jarvis-materialize-{}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let guard=Cleanup(dir);
+        let path=guard.0.join("model");
+        let mut r=Registry::new(1024);
+        r.register("embedding",&[3,4],DType::F32).unwrap();
+        r.register("final_norm",&[4],DType::F32).unwrap();
+        materialize_decoder(&path,&r,12,42).unwrap();
+        verify_decoder_file(&path,&r,12).unwrap();
+        load(&mut std::fs::File::open(&path).unwrap(),&r,12,|name,offset,values|{
+            let mut expected=vec![0.;values.len()];
+            initializer::fill_decoder(&r,name,42,offset,&mut expected).unwrap();
+            assert_eq!(values,expected.as_slice());Ok(())
+        }).unwrap();
+        let old=std::fs::read(&path).unwrap();
+        r.register("unknown",&[1],DType::F32).unwrap();
+        assert!(materialize_decoder(&path,&r,12,42).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),old);
+    }
+}
