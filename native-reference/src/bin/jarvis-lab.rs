@@ -188,6 +188,47 @@ fn train_dataset(input:&std::path::Path,root:&std::path::Path,output:&std::path:
     if restored.steps()!=trainer.steps(){return Err(io::Error::other("Checkpoint mismatch"));}
     Ok(format!("PASS: dataset training; train={ts:?}; validation={vs:?}; steps {start} -> {}; validation loss {before:.6} -> {after:.6}",restored.steps()))
 }
+// Epoch-level orchestration. Resume from any immutable epoch checkpoint.
+fn train_epochs(input:&std::path::Path,root:&std::path::Path,output:&std::path::Path,epochs:usize,patience:usize)->io::Result<()>{
+    use jarvis_native_reference::training::FullModelTrainer;
+    const B:usize=8*1024*1024;
+    if !(1..=1000).contains(&epochs) || !(1..=epochs).contains(&patience){return Err(io::Error::other("Invalid epochs or patience"));}
+    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    let train=dataset_files(&root.join("train"))?;
+    let validation=dataset_files(&root.join("validation"))?;
+    scan_dataset(&train,|_,_|Ok(()))?;
+    scan_dataset(&validation,|_,_|Ok(()))?;
+    let mut trainer=FullModelTrainer::load_checkpoint(input,B,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    let evaluate=|t:&FullModelTrainer|->io::Result<f64>{
+        let mut sum=0.;
+        let s=scan_dataset(&validation,|ids,targets|{
+            sum+=t.evaluate(ids,targets,B).map_err(err)?.loss as f64*targets.len() as f64;
+            Ok(())
+        })?;
+        let loss=sum/s.targets as f64;
+        if !loss.is_finite(){return Err(io::Error::other("Non-finite validation loss"));}
+        Ok(loss)
+    };
+    let mut best=evaluate(&trainer)?;
+    let mut best_path=input.to_path_buf();
+    let mut stale=0;
+    std::fs::create_dir(output)?;
+    println!("Baseline: steps={} validation_loss={best:.6}",trainer.steps());
+    for epoch in 1..=epochs{
+        scan_dataset(&train,|ids,targets|{trainer.step(ids,targets,B).map_err(err)?;Ok(())})?;
+        let loss=evaluate(&trainer)?;
+        let path=output.join(format!("epoch-{epoch:04}.jrv"));
+        trainer.save_checkpoint(&path,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
+        let restored=FullModelTrainer::load_checkpoint(&path,B,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
+        if restored.steps()!=trainer.steps() || evaluate(&restored)?.to_bits()!=loss.to_bits(){return Err(io::Error::other("Checkpoint mismatch"));}
+        drop(restored);
+        if loss<best{best=loss;best_path=path;stale=0;}else{stale+=1;}
+        println!("Epoch {epoch}: steps={} validation_loss={loss:.6} best={best:.6} stale={stale}",trainer.steps());
+        if stale>=patience{println!("Early stop: patience exhausted");break;}
+    }
+    println!("PASS: best checkpoint={} validation_loss={best:.6}",best_path.display());
+    Ok(())
+}
 fn route(line:&str)->(&'static str,&'static str,String){
     if let Some(hex)=line.strip_prefix("GET /api/generate/").and_then(|s|s.strip_suffix(" HTTP/1.1")){return match experiment(hex){Ok(s)=>("200 OK","text/plain; charset=utf-8",s),Err(e)=>("400 Bad Request","text/plain; charset=utf-8",e)};}
     match line{
@@ -220,6 +261,10 @@ fn serve(mut s:TcpStream)->io::Result<()>{
 fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     if !args.is_empty(){
+        if args.len()==6 && args[0]=="train-epochs"{
+            let parse=|i:usize|args[i].to_str().and_then(|s|s.parse::<usize>().ok()).ok_or_else(||io::Error::other("Invalid epoch argument"));
+            return train_epochs(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),std::path::Path::new(&args[3]),parse(4)?,parse(5)?);
+        }
         if args.len()==4 && args[0]=="train-dataset"{
             println!("{}",train_dataset(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),std::path::Path::new(&args[3]))?);return Ok(());
         }
@@ -238,7 +283,7 @@ fn main()->io::Result<()>{
             println!("{}",trained_generate(std::path::Path::new(&args[1]),prompt)?);return Ok(());
         }
         if args.len()==3 && args[0]=="train-resume"{println!("{}",resume_training(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?);return Ok(()); }
-        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT]"));}
+        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE]"));}
         let report=training_experiment(Some(std::path::Path::new(&args[1]))).map_err(|e|io::Error::other(format!("{e:?}")))?;
         println!("{report}");return Ok(());
     }
@@ -319,6 +364,32 @@ mod dataset_tests{
         let s=scan_dataset(&files,|_,targets|{actual.extend(targets.iter().map(|x|x.unwrap()));Ok(())}).unwrap();
         assert_eq!(actual,vec![65,257,209,143,257]);
         assert_eq!((s.files,s.bytes,s.windows,s.targets),(2,3,2,5));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod epoch_tests{
+    use super::*;
+    #[test]fn epochs_publish_and_resume(){
+        let root=std::env::temp_dir().join(format!("jarvis-epochs-{}",std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        for split in ["train","validation"]{std::fs::create_dir(root.join(split)).unwrap();}
+        std::fs::write(root.join("train/a.txt"),"AB").unwrap();
+        std::fs::write(root.join("validation/b.txt"),"BA").unwrap();
+        let initial=root.join("initial.jrv");
+        training_experiment(Some(&initial)).unwrap();
+        let run=root.join("run");
+        train_epochs(&initial,&root,&run,2,2).unwrap();
+        let last=run.join("epoch-0002.jrv");
+        assert!(last.is_file());
+        assert!(train_epochs(&last,&root,&run,1,1).is_err());
+        assert!(train_epochs(&last,&root,&root.join("invalid"),0,1).is_err());
+        train_epochs(&last,&root,&root.join("resume"),1,1).unwrap();
+        use jarvis_native_reference::training::FullModelTrainer;
+        let load=|p:&std::path::Path|FullModelTrainer::load_checkpoint(p,8*1024*1024,8*1024*1024).unwrap().steps();
+        assert_eq!(load(&last),14);
+        assert_eq!(load(&root.join("resume/epoch-0001.jrv")),15);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
