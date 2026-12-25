@@ -137,7 +137,7 @@ mod tests{
     #[test] fn exact_merge_order_and_overlap(){
         let a=b'a' as usize;let b=b'b' as usize;
         let t=ByteBpe::new(&[(a,b),(FIRST_MERGE,a),(a,a)]).unwrap();
-        assert_eq!(t.encode("ababa",5).unwrap(),vec![FIRST_MERGE+1,b,a]);
+        assert_eq!(t.encode("ababa",5).unwrap(),vec![FIRST_MERGE,FIRST_MERGE+1]);
         assert_eq!(t.encode("aaa",3).unwrap(),vec![FIRST_MERGE+2,a]);
         let m=t.encode("aba",1).unwrap();
         assert_eq!(t.decode(&m,3).unwrap(),"aba");
