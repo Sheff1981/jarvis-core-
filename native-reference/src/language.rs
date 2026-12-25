@@ -430,3 +430,71 @@ mod tests {
         assert!(matches!(LanguageModel::new(ModelConfig{max_context:0,..cfg()},&e,&layers,&s,&h),Err(Error::Shape)));
     }
 }
+
+/// A session borrows its model, preventing accidental reuse with different weights.
+pub struct IncrementalSession<'m,'a>{
+    model:&'m LanguageModel<'a>,
+    caches:Vec<crate::transformer::KvCache>,
+    position:usize,
+    capacity:usize,
+    scratch:usize,
+}
+impl<'a> LanguageModel<'a>{
+    /// Budget includes reserved KV payload and temporary activations, not weights.
+    pub fn session(&self,capacity:usize,budget:usize)->Result<IncrementalSession<'_,'a>,Error>{
+        if capacity==0 || capacity>self.max_context(){return Err(Error::Shape);}
+        let per=self.hidden.checked_mul(capacity).and_then(|n|n.checked_mul(8)).ok_or(Error::Budget)?;
+        let scratch=budget.checked_sub(per.checked_mul(self.blocks.len()).ok_or(Error::Budget)?).ok_or(Error::Budget)?;
+        let mut caches=Vec::new();
+        caches.try_reserve_exact(self.blocks.len()).map_err(|_|Error::Budget)?;
+        for _ in self.blocks{caches.push(crate::transformer::KvCache::new(self.hidden,capacity,per)?);}
+        Ok(IncrementalSession{model:self,caches,position:0,capacity,scratch})
+    }
+}
+impl IncrementalSession<'_,'_>{
+    pub fn len(&self)->usize{self.position}
+    pub fn is_empty(&self)->bool{self.position==0}
+    pub fn reset(&mut self){for c in &mut self.caches{c.reset();}self.position=0;}
+    pub fn step(&mut self,b:&dyn Backend,id:usize)->Result<Tensor,Error>{
+        if self.position>=self.capacity{return Err(Error::Budget);}
+        let m=self.model;let budget=self.scratch;
+        let result=(||{
+            let mut state=m.embed(&[id],budget)?;
+            for (layer,cache) in m.blocks.iter().zip(&mut self.caches){
+                state=layer.forward_token(b,m.config.block,&state,cache,remaining(budget,&state)?)?;
+            }
+            m.project(b,state,budget)
+        })();
+        if result.is_ok(){self.position+=1;}else{
+            for c in &mut self.caches{c.truncate(self.position)?;}
+        }
+        result
+    }
+}
+#[cfg(test)]
+mod session_tests{
+    use super::*;
+    use crate::backend::CpuReference;
+    fn t(d:&[usize],v:&[f32])->Tensor{Tensor::from_f32(Shape::new(d).unwrap(),v.to_vec(),4096).unwrap()}
+    #[test]fn multilayer_parity_reset_and_limits(){
+        let e=t(&[3,2],&[1.,2.,-1.,0.5,0.3,-0.7]);
+        let s=t(&[2],&[1.,0.8]);let w=t(&[2,2],&[0.2,0.3,-0.1,0.4]);
+        let h=t(&[2,3],&[1.,2.,3.,4.,5.,6.]);
+        let block=||BlockWeights{attention_norm:&s,q:&w,k:&w,v:&w,o:&w,ffn_norm:&s,gate:&w,up:&w,down:&w};
+        let layers=[block(),block()];
+        let m=LanguageModel::new(ModelConfig{block:BlockConfig{heads:1,epsilon:1e-5},max_context:3},&e,&layers,&s,&h).unwrap();
+        assert!(m.session(3,95).is_err());
+        let mut session=m.session(3,4096).unwrap();
+        let full=m.logits(&CpuReference,&[0,1,2],4096).unwrap();
+        for i in 0..3{
+            let y=session.step(&CpuReference,i).unwrap();
+            for (a,b) in values(&y).unwrap().iter().zip(&values(&full).unwrap()[i*3..i*3+3]){assert!((a-b).abs()<2e-5);}
+        }
+        assert!(session.step(&CpuReference,0).is_err());
+        session.reset();assert!(session.is_empty());
+        assert!(session.step(&CpuReference,3).is_err());assert!(session.is_empty());
+        assert!(session.step(&CpuReference,0).is_ok());
+        let mut tiny=m.session(3,96).unwrap();
+        assert!(tiny.step(&CpuReference,0).is_err());assert!(tiny.is_empty());
+    }
+}
