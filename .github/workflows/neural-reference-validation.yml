@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m unittest -v jarvis.training_optimizer jarvis.training_autograd jarvis.training_tensor jarvis.training_layers jarvis.training_checkpoint jarvis.training_attention jarvis.training_transformer jarvis.training_language jarvis.training_position jarvis.training_transfer jarvis.training_order
+      - run: python -m unittest -v jarvis.training_optimizer jarvis.training_autograd jarvis.training_tensor jarvis.training_layers jarvis.training_checkpoint jarvis.training_attention jarvis.training_transformer jarvis.training_language jarvis.training_position jarvis.training_transfer jarvis.training_order jarvis.training_rope
       - run: python -c "from jarvis.training_layers import Network, Tensor, mse; n=Network(); x=Tensor([[0,0],[0,1],[1,0],[1,1]]); y=Tensor([[0],[1],[1],[0]]); print('initial',mse(n.predict(x),y).data); [n.train_step(x,y) for _ in range(500)]; print('final',mse(n.predict(x),y).data); print('predictions',n.predict(x).values())"
       - run: python -c "from jarvis.training_language import LanguageModel; m=LanguageModel(vocab=4,layers=1); s=[0,1,2,3]; a=m.loss(s[:-1],s[1:]).data; [m.train_step(s) for _ in range(60)]; b=m.loss(s[:-1],s[1:]).data; print('parameters',len(m.params),'initial_loss',a,'final_loss',b,'training_accuracy',sum(m.next_token(s[:i])==s[i] for i in range(1,len(s)))/3); assert b<a*0.5"
 
