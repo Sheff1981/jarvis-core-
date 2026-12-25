@@ -340,6 +340,32 @@ fn dialogue_trainer(vocab:usize)->Result<jarvis_native_reference::training::Full
     let trainer=FullModelTrainer::new(ModelConfig{block:BlockConfig{heads:2,epsilon:1e-5},max_context:128},weights,AdamWConfig{learning_rate:0.01,beta1:0.9,beta2:0.999,epsilon:1e-8,weight_decay:0.,clip_norm:Some(1.)},B)?;
     Ok(trainer)
 }
+fn decode_dialogue_tokens(tok:&ByteBpe,ids:&[usize])->Result<Vec<u8>,jarvis_native_reference::Error>{
+    use jarvis_native_reference::tokenizer::EOS;
+    tok.decode_bytes(ids.strip_suffix(&[EOS]).unwrap_or(ids),8192)
+}
+#[cfg(test)]
+mod dialogue_bpe_regression {
+    use super::*;
+    #[test]
+    fn terminal_eos_is_not_text(){
+        use jarvis_native_reference::tokenizer::{EOS,USER};
+        let tok=ByteBpe::new(&[]).unwrap();
+        let mut ids=tok.encode("Привет",64).unwrap();
+        assert_eq!(decode_dialogue_tokens(&tok,&ids).unwrap(),"Привет".as_bytes());
+        ids.push(EOS);
+        assert_eq!(decode_dialogue_tokens(&tok,&ids).unwrap(),"Привет".as_bytes());
+        assert!(decode_dialogue_tokens(&tok,&[EOS,65]).is_err());
+        assert!(decode_dialogue_tokens(&tok,&[USER,EOS]).is_err());
+        assert!(decode_dialogue_tokens(&tok,&[EOS,EOS]).is_err());
+    }
+    #[test]
+    fn dialogue_trial_runs_end_to_end(){
+        let report=dialogue_trial(1).unwrap();
+        assert!(report.contains("BPE vocabulary:"));
+        assert!(report.contains("held-out exact match"));
+    }
+}
 fn dialogue_trial(epochs:usize)->io::Result<String>{
     use jarvis_native_reference::generation::{generate_incremental,GenerationConfig};
     const B:usize=8*1024*1024;
@@ -381,7 +407,7 @@ fn dialogue_trial(epochs:usize)->io::Result<String>{
             let (ids,targets)=bpe_instruction(&tok,q,a,128).map_err(err)?;
             let prefix=targets.iter().position(Option::is_some).unwrap()+1;
             let g=t.with_model(|model|generate_incremental(model,&CpuReference,&ids[..prefix],GenerationConfig{sampling:Sampling{temperature:0.,top_k:0,top_p:1.,seed:42},max_new_tokens:48,eos:Some(257),forbidden:&[256,258,259,260,261,262],budget:B},&AtomicBool::new(false))).map_err(err)?;
-            let bytes=tok.decode_bytes(g.generated(),8192).map_err(err)?;
+            let bytes=decode_dialogue_tokens(&tok,g.generated()).map_err(err)?;
             let utf8=std::str::from_utf8(&bytes);
             valid+=usize::from(utf8.is_ok());
             let ok=bytes==a.as_bytes() && g.generated().last()==Some(&257);
