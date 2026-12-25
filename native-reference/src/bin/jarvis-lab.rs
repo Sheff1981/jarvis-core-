@@ -773,7 +773,7 @@ fn foundation_pretrain(root:&std::path::Path,output:&std::path::Path,epochs:usiz
         }
         let loss=evaluate(&t)?;
         let path=output.join(format!("pretrain-{epoch:04}.jrv"));
-        save_dialogue_bundle(&path,&artifact,&t.checkpoint_bytes(DIALOGUE_BUDGET).map_err(err)?)?;
+        save_dialogue_bundle(&path,&artifact,&t.checkpoint_bytes(DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?)?;
         let (restored_tok,restored)=load_dialogue_bundle(&path)?;
         if restored.steps()!=t.steps() || restored_tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?!=artifact || evaluate(&restored)?.to_bits()!=loss.to_bits(){return Err(io::Error::other("Pretraining checkpoint mismatch"));}
         println!("Epoch {epoch}: steps={} tokens={tokens} validation_loss={loss:.6} perplexity={:.6} PASS checkpoint",t.steps(),loss.exp());
