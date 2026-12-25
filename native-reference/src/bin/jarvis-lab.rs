@@ -2,7 +2,7 @@
 use std::{io::{self,Read,Write},net::{TcpListener,TcpStream},time::Duration};
 use jarvis_native_reference::{parameters::{DecoderLayout,DType},checkpoint,inference::ResidentModel,backend::CpuReference,initializer::Init,generation::{Sampling,TextConfig},tokenizer::ByteBpe};
 use std::sync::atomic::AtomicBool;
-const PAGE:&str=r#"<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>JARVIS LAB</title><style>body{background:#101820;color:#d9e8ef;font:16px system-ui;max-width:720px;margin:40px auto;padding:20px}h1{color:#65d5ff}pre{white-space:pre-wrap;background:#192934;padding:20px;border-radius:12px}button{padding:12px;border:0;border-radius:8px;background:#65d5ff;color:#101820}</style><h1>JARVIS LAB</h1><p>Native Rust · System Diagnostics</p><pre id="status">Проверка...</pre><button id="refresh">Обновить диагностику</button><p>Экспериментальная генерация: веса случайные, осмысленных ответов пока нет.</p><input id="prompt" maxlength="64" placeholder="Введите текст"><button id="send">Тест ядра</button><pre id="answer"></pre><button id="train">Тест обучения (12 шагов)</button><pre id="training"></pre><script>async function refresh(){try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error(r.status);document.getElementById('status').textContent=JSON.stringify(await r.json(),null,2)}catch(e){document.getElementById('status').textContent='FAIL: '+e.message}}document.getElementById('refresh').onclick=refresh;refresh();document.getElementById("send").onclick=async()=>{const a=document.getElementById("answer");try{const bytes=new TextEncoder().encode(document.getElementById("prompt").value);const hex=Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");const r=await fetch("/api/generate/"+hex);a.textContent=await r.text()}catch(e){a.textContent=e.message}};document.getElementById("train").onclick=async()=>{const b=document.getElementById("train"),a=document.getElementById("training");b.disabled=true;a.textContent="Обучение...";try{a.textContent=await (await fetch("/api/training-test",{cache:"no-store"})).text()}catch(e){a.textContent=e.message}finally{b.disabled=false}}</script></html>"#;
+const PAGE:&str=r#"<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>JARVIS LAB</title><style>body{background:#101820;color:#d9e8ef;font:16px system-ui;max-width:720px;margin:40px auto;padding:20px}h1{color:#65d5ff}pre{white-space:pre-wrap;background:#192934;padding:20px;border-radius:12px}button{padding:12px;border:0;border-radius:8px;background:#65d5ff;color:#101820}</style><h1>JARVIS LAB</h1><p>Native Rust · System Diagnostics</p><pre id="status">Проверка...</pre><button id="refresh">Обновить диагностику</button><p>Экспериментальная генерация: веса случайные, осмысленных ответов пока нет.</p><input id="prompt" maxlength="64" placeholder="Введите текст"><button id="send">Тест ядра</button><pre id="answer"></pre><button id="train">Тест обучения (12 шагов)</button><pre id="training"></pre><button id="trial">Русский диалог: эксперимент</button><pre id="trialresult"></pre><script>async function refresh(){try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error(r.status);document.getElementById('status').textContent=JSON.stringify(await r.json(),null,2)}catch(e){document.getElementById('status').textContent='FAIL: '+e.message}}document.getElementById('refresh').onclick=refresh;refresh();document.getElementById("send").onclick=async()=>{const a=document.getElementById("answer");try{const bytes=new TextEncoder().encode(document.getElementById("prompt").value);const hex=Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");const r=await fetch("/api/generate/"+hex);a.textContent=await r.text()}catch(e){a.textContent=e.message}};document.getElementById("train").onclick=async()=>{const b=document.getElementById("train"),a=document.getElementById("training");b.disabled=true;a.textContent="Обучение...";try{a.textContent=await (await fetch("/api/training-test",{cache:"no-store"})).text()}catch(e){a.textContent=e.message}finally{b.disabled=false}};document.getElementById("trial").onclick=async()=>{const b=document.getElementById("trial"),a=document.getElementById("trialresult");b.disabled=true;a.textContent="Обучение...";try{a.textContent=await (await fetch("/api/dialogue-trial",{cache:"no-store"})).text()}catch(e){a.textContent=e.message}finally{b.disabled=false}}</script></html>"#;
 fn experiment(hex:&str)->Result<String,String>{
     if hex.len()>128 || hex.len()%2!=0 || !hex.bytes().all(|b|b.is_ascii_hexdigit()){return Err("Invalid prompt".into());}
     let bytes=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16)).collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
@@ -309,9 +309,67 @@ fn read_dialogue_corpus(path:&std::path::Path)->io::Result<String>{
     if s.len()>1024*1024{return Err(io::Error::other("Corpus exceeds 1 MiB"));}
     Ok(s)
 }
+fn dialogue_trainer()->Result<jarvis_native_reference::training::FullModelTrainer,jarvis_native_reference::Error>{
+    use jarvis_native_reference::{training::{FullModelTrainer,AdamWConfig},language::ModelConfig,transformer::BlockConfig,storage::Tensor,tensor::Shape,initializer::{fill_decoder},Error};
+    const B:usize=8*1024*1024;
+    let layout=DecoderLayout{vocab:263,hidden:16,heads:2,layers:1,ff:32};
+    let reg=layout.registry(DType::F32,B as u64).map_err(|_|Error::Shape)?;
+    let names=["embedding","layers.0000.attention_norm","layers.0000.q","layers.0000.k","layers.0000.v","layers.0000.o","layers.0000.ffn_norm","layers.0000.gate","layers.0000.up","layers.0000.down","final_norm","head"];
+    let mut weights=Vec::new();
+    for name in names{
+        let p=reg.get(name).ok_or(Error::Shape)?;
+        let mut v=vec![0.;p.elements as usize];
+        fill_decoder(&reg,name,42,0,&mut v).map_err(|_|Error::Shape)?;
+        let dims=p.shape.iter().map(|&x|x as usize).collect::<Vec<_>>();
+        weights.push(Tensor::from_f32(Shape::new(&dims)?,v,B)?);
+    }
+    let trainer=FullModelTrainer::new(ModelConfig{block:BlockConfig{heads:2,epsilon:1e-5},max_context:128},weights,AdamWConfig{learning_rate:0.01,beta1:0.9,beta2:0.999,epsilon:1e-8,weight_decay:0.,clip_norm:Some(1.)},B)?;
+    Ok(trainer)
+}
+fn dialogue_trial(epochs:usize)->io::Result<String>{
+    use jarvis_native_reference::generation::{generate_incremental,GenerationConfig};
+    const B:usize=8*1024*1024;
+    if !(1..=100).contains(&epochs){return Err(io::Error::other("Epochs must be 1..100"));}
+    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    let train=include_str!("../../corpora/dialogue-ru/train.tsv");
+    let validation=include_str!("../../corpora/dialogue-ru/validation.tsv");
+    dialogue_corpus_check(train,validation,128)?;
+    let mut t=dialogue_trainer().map_err(err)?;
+    let evaluate=|t:&jarvis_native_reference::training::FullModelTrainer,data:&str|->io::Result<f64>{
+        let mut sum=0.;let mut count=0;
+        for line in data.lines(){
+            let (q,a)=line.split_once('\t').ok_or_else(||io::Error::other("TSV"))?;
+            let (ids,targets)=instruction_example(q,a,128).map_err(err)?;
+            let n=targets.iter().flatten().count();
+            sum+=t.evaluate(&ids,&targets,B).map_err(err)?.loss as f64*n as f64;count+=n;
+        }
+        Ok(sum/count as f64)
+    };
+    let before=evaluate(&t,train)?;let vb=evaluate(&t,validation)?;
+    for _ in 0..epochs{for line in train.lines(){
+        let (q,a)=line.split_once('\t').unwrap();
+        let (ids,targets)=instruction_example(q,a,128).map_err(err)?;
+        t.step(&ids,&targets,B).map_err(err)?;
+    }}
+    let after=evaluate(&t,train)?;let va=evaluate(&t,validation)?;
+    let mut report=format!("Training steps: {}\nTrain loss: {before:.6} -> {after:.6}\nValidation loss: {vb:.6} -> {va:.6}\n",t.steps());
+    let mut correct=0;let mut total=0;
+    for line in validation.lines(){
+        let (q,a)=line.split_once('\t').unwrap();
+        let (ids,targets)=instruction_example(q,a,128).map_err(err)?;
+        let prefix=targets.iter().position(Option::is_some).unwrap()+1;
+        let g=t.with_model(|model|generate_incremental(model,&CpuReference,&ids[..prefix],GenerationConfig{sampling:Sampling{temperature:0.,top_k:0,top_p:1.,seed:42},max_new_tokens:48,eos:Some(257),forbidden:&[256,258,259,260,261,262],budget:B},&AtomicBool::new(false))).map_err(err)?;
+        let bytes=g.generated().iter().filter_map(|&id|u8::try_from(id).ok()).collect::<Vec<_>>();
+        let ok=bytes==a.as_bytes();correct+=usize::from(ok);total+=1;
+        report.push_str(&format!("{q}\nExpected: {a}\nGenerated: {:?}\n{}\n",String::from_utf8_lossy(&bytes),if ok{"PASS"}else{"FAIL"}));
+    }
+    report.push_str(&format!("{}: held-out exact match {correct}/{total}",if correct==total && va<vb && after<before{"PASS"}else{"FAIL"}));
+    Ok(report)
+}
 fn route(line:&str)->(&'static str,&'static str,String){
     if let Some(hex)=line.strip_prefix("GET /api/generate/").and_then(|s|s.strip_suffix(" HTTP/1.1")){return match experiment(hex){Ok(s)=>("200 OK","text/plain; charset=utf-8",s),Err(e)=>("400 Bad Request","text/plain; charset=utf-8",e)};}
     match line{
+        "GET /api/dialogue-trial HTTP/1.1"=>match dialogue_trial(3){Ok(s)=>("200 OK","text/plain; charset=utf-8",s),Err(e)=>("500 Internal Server Error","text/plain",format!("FAIL: {e:?}"))},
         "GET /api/training-test HTTP/1.1"=>match training_experiment(None){Ok(s)=>("200 OK","text/plain; charset=utf-8",s),Err(e)=>("500 Internal Server Error","text/plain",format!("FAIL: {e:?}"))},
         "GET / HTTP/1.1"|"GET / HTTP/1.0"=>("200 OK","text/html; charset=utf-8",PAGE.into()),
         "GET /api/status HTTP/1.1"|"GET /api/status HTTP/1.0"=>{
@@ -341,6 +399,10 @@ fn serve(mut s:TcpStream)->io::Result<()>{
 fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     if !args.is_empty(){
+        if args.len()==2 && args[0]=="dialogue-trial"{
+            let epochs=args[1].to_str().and_then(|s|s.parse::<usize>().ok()).ok_or_else(||io::Error::other("Invalid epochs"))?;
+            println!("{}",dialogue_trial(epochs)?);return Ok(());
+        }
         if args.len()==4 && args[0]=="dialogue-check"{
             let limit=args[3].to_str().and_then(|s|s.parse::<usize>().ok()).ok_or_else(||io::Error::other("Invalid context"))?;
             let (a,b)=dialogue_corpus_check(&read_dialogue_corpus(std::path::Path::new(&args[1]))?,&read_dialogue_corpus(std::path::Path::new(&args[2]))?,limit)?;
