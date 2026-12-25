@@ -50,3 +50,86 @@ mod tests{
         assert_eq!(x.payload_bytes(),3);
     }
 }
+
+
+/// Single-writer persistent corpus. Numbered immutable UTF-8 documents are the
+/// durable index; duplicate detection scans one bounded document at a time.
+pub struct DiskCorpus { root:std::path::PathBuf, max_document_bytes:usize, max_documents:usize }
+impl DiskCorpus {
+    pub fn open(root:&std::path::Path,max_document_bytes:usize,max_documents:usize)->io::Result<Self>{
+        if max_document_bytes==0 || max_documents==0{return Err(io::Error::other("Invalid corpus limits"));}
+        std::fs::create_dir_all(root)?;
+        if !std::fs::symlink_metadata(root)?.is_dir(){return Err(io::Error::other("Invalid corpus directory"));}
+        Ok(Self{root:root.to_path_buf(),max_document_bytes,max_documents})
+    }
+    fn paths(&self)->io::Result<Vec<std::path::PathBuf>>{
+        let mut paths=Vec::new();
+        for entry in std::fs::read_dir(&self.root)?{
+            let entry=entry?;
+            let name=entry.file_name();
+            let name=name.to_str().ok_or_else(||io::Error::other("Invalid filename"))?;
+            if !entry.file_type()?.is_file() || name.len()!=24 || !name.ends_with(".txt") || !name[..20].bytes().all(|b|b.is_ascii_digit()){
+                return Err(io::Error::other("Unexpected corpus entry"));
+            }
+            if paths.len()>=self.max_documents{return Err(io::Error::other("Document count exceeded"));}
+            paths.push(entry.path());
+        }
+        paths.sort();
+        for (i,p) in paths.iter().enumerate(){
+            if p.file_name().and_then(|n|n.to_str())!=Some(format!("{i:020}.txt").as_str()){return Err(io::Error::other("Non-contiguous corpus index"));}
+        }
+        Ok(paths)
+    }
+    pub fn len(&self)->io::Result<usize>{Ok(self.paths()?.len())}
+    pub fn is_empty(&self)->io::Result<bool>{Ok(self.len()?==0)}
+    pub fn ingest(&mut self,reader:impl Read)->io::Result<Admission>{
+        use std::io::Write;
+        let mut normalizer=CorpusIndex::new(usize::MAX,1);
+        let clean=match normalizer.ingest(reader,self.max_document_bytes)?{
+            Admission::Accepted(s)=>s,other=>return Ok(other)
+        };
+        let key=clean.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let paths=self.paths()?;
+        for p in &paths{
+            let mut existing=CorpusIndex::new(usize::MAX,1);
+            let text=match existing.ingest(std::fs::File::open(p)?,self.max_document_bytes)?{
+                Admission::Accepted(s)=>s,_=>return Err(io::Error::other("Invalid stored document"))
+            };
+            if text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()==key{return Ok(Admission::Duplicate);}
+        }
+        if paths.len()>=self.max_documents{return Err(io::Error::other("Document count exceeded"));}
+        let path=self.root.join(format!("{:020}.txt",paths.len()));
+        let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let result=file.write_all(clean.as_bytes()).and_then(|_|file.sync_all());
+        drop(file);
+        if let Err(e)=result{let _=std::fs::remove_file(&path);return Err(e);}
+        Ok(Admission::Accepted(clean))
+    }
+    pub fn visit(&self,mut emit:impl FnMut(&str)->io::Result<()>)->io::Result<()>{
+        for p in self.paths()?{
+            let mut normalizer=CorpusIndex::new(usize::MAX,1);
+            match normalizer.ingest(std::fs::File::open(p)?,self.max_document_bytes)?{
+                Admission::Accepted(s)=>emit(&s)?,_=>return Err(io::Error::other("Invalid stored document"))
+            }
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod disk_tests{
+    use super::*;
+    #[test] fn persistent_reopen(){
+        let root=std::env::temp_dir().join(format!("jarvis-corpus-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut c=DiskCorpus::open(&root,128,2).unwrap();
+        assert_eq!(c.ingest("Наука".as_bytes()).unwrap(),Admission::Accepted("Наука".into()));
+        drop(c);
+        let mut c=DiskCorpus::open(&root,128,2).unwrap();
+        assert_eq!(c.ingest(" НАУКА ".as_bytes()).unwrap(),Admission::Duplicate);
+        c.ingest("Физика".as_bytes()).unwrap();
+        assert!(c.ingest("Математика".as_bytes()).is_err());
+        let mut docs=Vec::new();
+        c.visit(|s|{docs.push(s.to_owned());Ok(())}).unwrap();
+        assert_eq!(docs,vec!["Наука","Физика"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
