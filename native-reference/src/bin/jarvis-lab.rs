@@ -2,7 +2,7 @@
 use std::{io::{self,Read,Write},net::{TcpListener,TcpStream},time::Duration};
 use jarvis_native_reference::{parameters::{DecoderLayout,DType},checkpoint,inference::ResidentModel,backend::CpuReference,initializer::Init,generation::{Sampling,TextConfig},tokenizer::ByteBpe};
 use std::sync::atomic::AtomicBool;
-const PAGE:&str=r#"<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>JARVIS LAB</title><style>body{background:#101820;color:#d9e8ef;font:16px system-ui;max-width:720px;margin:40px auto;padding:20px}h1{color:#65d5ff}pre{white-space:pre-wrap;background:#192934;padding:20px;border-radius:12px}button{padding:12px;border:0;border-radius:8px;background:#65d5ff;color:#101820}</style><h1>JARVIS LAB</h1><p>Native Rust · System Diagnostics</p><pre id="status">Проверка...</pre><button id="refresh">Обновить диагностику</button><p>Экспериментальная генерация: веса случайные, осмысленных ответов пока нет.</p><input id="prompt" maxlength="64" placeholder="Введите текст"><button id="send">Тест ядра</button><pre id="answer"></pre><script>async function refresh(){try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error(r.status);document.getElementById('status').textContent=JSON.stringify(await r.json(),null,2)}catch(e){document.getElementById('status').textContent='FAIL: '+e.message}}document.getElementById('refresh').onclick=refresh;refresh();document.getElementById("send").onclick=async()=>{const a=document.getElementById("answer");try{const bytes=new TextEncoder().encode(document.getElementById("prompt").value);const hex=Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");const r=await fetch("/api/generate/"+hex);a.textContent=await r.text()}catch(e){a.textContent=e.message}}</script></html>"#;
+const PAGE:&str=r#"<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>JARVIS LAB</title><style>body{background:#101820;color:#d9e8ef;font:16px system-ui;max-width:720px;margin:40px auto;padding:20px}h1{color:#65d5ff}pre{white-space:pre-wrap;background:#192934;padding:20px;border-radius:12px}button{padding:12px;border:0;border-radius:8px;background:#65d5ff;color:#101820}</style><h1>JARVIS LAB</h1><p>Native Rust · System Diagnostics</p><pre id="status">Проверка...</pre><button id="refresh">Обновить диагностику</button><p>Экспериментальная генерация: веса случайные, осмысленных ответов пока нет.</p><input id="prompt" maxlength="64" placeholder="Введите текст"><button id="send">Тест ядра</button><pre id="answer"></pre><button id="train">Тест обучения (12 шагов)</button><pre id="training"></pre><script>async function refresh(){try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error(r.status);document.getElementById('status').textContent=JSON.stringify(await r.json(),null,2)}catch(e){document.getElementById('status').textContent='FAIL: '+e.message}}document.getElementById('refresh').onclick=refresh;refresh();document.getElementById("send").onclick=async()=>{const a=document.getElementById("answer");try{const bytes=new TextEncoder().encode(document.getElementById("prompt").value);const hex=Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");const r=await fetch("/api/generate/"+hex);a.textContent=await r.text()}catch(e){a.textContent=e.message}};document.getElementById("train").onclick=async()=>{const b=document.getElementById("train"),a=document.getElementById("training");b.disabled=true;a.textContent="Обучение...";try{a.textContent=await (await fetch("/api/training-test",{cache:"no-store"})).text()}catch(e){a.textContent=e.message}finally{b.disabled=false}}</script></html>"#;
 fn experiment(hex:&str)->Result<String,String>{
     if hex.len()>128 || hex.len()%2!=0 || !hex.bytes().all(|b|b.is_ascii_hexdigit()){return Err("Invalid prompt".into());}
     let bytes=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16)).collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
@@ -14,11 +14,33 @@ fn experiment(hex:&str)->Result<String,String>{
     checkpoint::save_initialized(&mut data,&reg,4096,42,|name|if name.ends_with("norm"){Init::One}else{Init::Normal{std:0.02}}).map_err(|e|e.to_string())?;
     let model=ResidentModel::load(&mut &data[..],layout,4096,8*1024*1024).map_err(|e|format!("{e:?}"))?;
     let t=model.generate_text(&CpuReference,&tok,&prompt,96,TextConfig{sampling:Sampling{temperature:0.,top_k:0,top_p:1.,seed:42},max_new_tokens:8,budget:8*1024*1024,max_output_bytes:64},&AtomicBool::new(false)).map_err(|e|format!("{e:?}"))?;
-    Ok(format!("PASS: native inference\\nUNTRAINED MODEL\\nTokens: {:?}\\nBytes: {:?}\\nText (lossy): {:?}",t.generation.generated(),t.bytes,String::from_utf8_lossy(&t.bytes)))
+    Ok(format!("PASS: native inference\nUNTRAINED MODEL\nTokens: {:?}\nBytes: {:?}\nText (lossy): {:?}",t.generation.generated(),t.bytes,String::from_utf8_lossy(&t.bytes)))
+}
+fn training_experiment()->Result<String,jarvis_native_reference::Error>{
+    use jarvis_native_reference::{training::{FullModelTrainer,AdamWConfig},language::ModelConfig,transformer::BlockConfig,storage::Tensor,tensor::Shape,initializer::{fill_decoder},Error};
+    const B:usize=8*1024*1024;
+    let layout=DecoderLayout{vocab:263,hidden:8,heads:2,layers:1,ff:16};
+    let reg=layout.registry(DType::F32,B as u64).map_err(|_|Error::Shape)?;
+    let names=["embedding","layers.0000.attention_norm","layers.0000.q","layers.0000.k","layers.0000.v","layers.0000.o","layers.0000.ffn_norm","layers.0000.gate","layers.0000.up","layers.0000.down","final_norm","head"];
+    let mut weights=Vec::new();
+    for name in names{
+        let p=reg.get(name).ok_or(Error::Shape)?;
+        let mut v=vec![0.;p.elements as usize];
+        fill_decoder(&reg,name,42,0,&mut v).map_err(|_|Error::Shape)?;
+        let dims=p.shape.iter().map(|&x|x as usize).collect::<Vec<_>>();
+        weights.push(Tensor::from_f32(Shape::new(&dims)?,v,B)?);
+    }
+    let mut trainer=FullModelTrainer::new(ModelConfig{block:BlockConfig{heads:2,epsilon:1e-5},max_context:32},weights,AdamWConfig{learning_rate:0.01,beta1:0.9,beta2:0.999,epsilon:1e-8,weight_decay:0.,clip_norm:Some(1.)},B)?;
+    let ids=[256,65,66,65];let targets=[Some(65),Some(66),Some(65),Some(257)];
+    let before=trainer.evaluate(&ids,&targets,B)?.loss;
+    for _ in 0..12{trainer.step(&ids,&targets,B)?;}
+    let after=trainer.evaluate(&ids,&targets,B)?.loss;
+    Ok(format!("{}: native training\nParameters: {}\nSteps: {}\nLoss before: {:.6}\nLoss after: {:.6}\nSynthetic training only; weights not saved",if after<before{"PASS"}else{"FAIL"},trainer.parameter_count(),trainer.steps(),before,after))
 }
 fn route(line:&str)->(&'static str,&'static str,String){
     if let Some(hex)=line.strip_prefix("GET /api/generate/").and_then(|s|s.strip_suffix(" HTTP/1.1")){return match experiment(hex){Ok(s)=>("200 OK","text/plain; charset=utf-8",s),Err(e)=>("400 Bad Request","text/plain; charset=utf-8",e)};}
     match line{
+        "GET /api/training-test HTTP/1.1"=>match training_experiment(){Ok(s)=>("200 OK","text/plain; charset=utf-8",s),Err(e)=>("500 Internal Server Error","text/plain",format!("FAIL: {e:?}"))},
         "GET / HTTP/1.1"|"GET / HTTP/1.0"=>("200 OK","text/html; charset=utf-8",PAGE.into()),
         "GET /api/status HTTP/1.1"|"GET /api/status HTTP/1.0"=>{
             match DecoderLayout::BILLION.registry(DType::F32,u64::MAX){
@@ -55,5 +77,6 @@ mod tests{
     use super::*;
     #[test]fn status_is_real_registry(){let (s,_,b)=route("GET /api/status HTTP/1.1");assert_eq!(s,"200 OK");assert!(b.contains("1032931328"));assert!(b.contains(r#""trained_weights":false"#));}
     #[test]fn inference_route(){assert_eq!(route("GET /api/generate/6869 HTTP/1.1").0,"200 OK");assert_eq!(route("GET /api/generate/zz HTTP/1.1").0,"400 Bad Request");}
+    #[test]fn training_route(){let (s,_,b)=route("GET /api/training-test HTTP/1.1");assert_eq!(s,"200 OK");assert!(b.starts_with("PASS: native training"),"{b}");}
     #[test]fn routes(){assert_eq!(route("GET / HTTP/1.1").0,"200 OK");assert_eq!(route("POST / HTTP/1.1").0,"404 Not Found");}
 }
