@@ -514,3 +514,89 @@ mod session_history_tests{
         assert_eq!(s.history().next().unwrap().assistant,"b");assert_eq!(s.used,3);
     }
 }
+
+
+/// Versioned local dialogue snapshots. Payload limits are supplied by the caller.
+impl DialogueSession {
+    pub fn save(&self,path:&std::path::Path)->std::io::Result<()>{
+        use std::io::Write;
+        crate::checkpoint::atomic_save(path,|w|{
+            w.write_all(b"JRVDL001")?;
+            w.write_all(&(self.len() as u64).to_le_bytes())?;
+            fn field(w:&mut impl Write,s:&str)->std::io::Result<()>{
+                w.write_all(&(s.len() as u64).to_le_bytes())?;
+                w.write_all(s.as_bytes())
+            }
+            field(w,&self.system)?;
+            for (u,a) in &self.history{field(w,u)?;field(w,a)?;}
+            Ok(())
+        })
+    }
+    pub fn load(path:&std::path::Path,max_turns:usize,max_bytes:usize)->std::io::Result<Self>{
+        Self::read_snapshot(&mut std::io::BufReader::new(std::fs::File::open(path)?),max_turns,max_bytes)
+    }
+    fn read_snapshot(r:&mut impl std::io::Read,max_turns:usize,max_bytes:usize)->std::io::Result<Self>{
+        use std::io::{Error as Io,ErrorKind};
+        fn invalid()->Io{Io::new(ErrorKind::InvalidData,"invalid dialogue snapshot")}
+        fn number(r:&mut impl std::io::Read)->std::io::Result<usize>{
+            let mut b=[0;8];r.read_exact(&mut b)?;
+            usize::try_from(u64::from_le_bytes(b)).map_err(|_|invalid())
+        }
+        fn field(r:&mut impl std::io::Read,left:&mut usize)->std::io::Result<String>{
+            let n=number(r)?;
+            *left=left.checked_sub(n).ok_or_else(invalid)?;
+            let mut b=Vec::new();b.try_reserve_exact(n).map_err(|_|invalid())?;
+            b.resize(n,0);r.read_exact(&mut b)?;
+            String::from_utf8(b).map_err(|_|invalid())
+        }
+        if max_turns==0 || max_turns>4096{return Err(invalid());}
+        let mut magic=[0;8];r.read_exact(&mut magic)?;
+        if &magic!=b"JRVDL001"{return Err(invalid());}
+        let count=number(r)?;
+        if count>max_turns{return Err(invalid());}
+        let mut left=max_bytes;
+        let system=field(r,&mut left)?;
+        let mut s=Self{used:system.len(),system,history:Default::default(),max_turns,max_bytes};
+        s.history.try_reserve_exact(count).map_err(|_|invalid())?;
+        for _ in 0..count{
+            let u=field(r,&mut left)?;let a=field(r,&mut left)?;
+            if u.is_empty(){return Err(invalid());}
+            s.history.push_back((u,a));
+        }
+        s.used=max_bytes-left;
+        let mut tail=[0;1];if r.read(&mut tail)?!=0{return Err(invalid());}
+        Ok(s)
+    }
+}
+#[cfg(test)]
+mod dialogue_snapshot_tests{
+    use super::*;
+    fn sample()->Vec<u8>{
+        let mut b=b"JRVDL001".to_vec();b.extend(1u64.to_le_bytes());
+        for s in ["Система","Привет","Ответ"]{b.extend((s.len() as u64).to_le_bytes());b.extend(s.as_bytes());}
+        b
+    }
+    #[test]fn restore_unicode_and_limits(){
+        let b=sample();let s=DialogueSession::read_snapshot(&mut &b[..],2,128).unwrap();
+        assert_eq!(s.system,"Система");assert_eq!(s.history().next().unwrap().assistant,"Ответ");
+        assert!(DialogueSession::read_snapshot(&mut &b[..],2,1).is_err());
+    }
+    #[test]fn reject_malformed(){
+        let b=sample();
+        for n in 0..b.len(){assert!(DialogueSession::read_snapshot(&mut &b[..n],2,128).is_err());}
+        let mut extra=b.clone();extra.push(0);
+        assert!(DialogueSession::read_snapshot(&mut &extra[..],2,128).is_err());
+        let mut bad=b;bad[24]=255;
+        assert!(DialogueSession::read_snapshot(&mut &bad[..],2,128).is_err());
+    }
+    #[test]fn disk_roundtrip(){
+        let p=std::env::temp_dir().join(format!("jarvis-dialogue-{}-snapshot",std::process::id()));
+        let mut s=DialogueSession::new("system",2,128).unwrap();
+        s.record("Привет","Мир").unwrap();s.save(&p).unwrap();
+        let t=DialogueSession::load(&p,2,128).unwrap();
+        assert_eq!(t.history().next().unwrap().user,"Привет");
+        s.clear();s.save(&p).unwrap();
+        assert!(DialogueSession::load(&p,2,128).unwrap().is_empty());
+        std::fs::remove_file(p).unwrap();
+    }
+}
