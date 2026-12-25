@@ -4,6 +4,7 @@ pub mod parameters;
 pub mod initializer;
 pub mod memory_planner;
 pub mod sharded_storage;
+pub mod checkpoint;
 pub mod storage;
 pub mod backend;
 pub mod transformer;
