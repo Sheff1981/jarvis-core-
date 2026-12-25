@@ -229,6 +229,63 @@ fn train_epochs(input:&std::path::Path,root:&std::path::Path,output:&std::path::
     println!("PASS: best checkpoint={} validation_loss={best:.6}",best_path.display());
     Ok(())
 }
+// One complete instruction per example; never truncate a UTF-8 turn.
+fn instruction_example(question:&str,answer:&str,limit:usize)->Result<(Vec<usize>,Vec<Option<usize>>),jarvis_native_reference::Error>{
+    use jarvis_native_reference::{Error,tokenizer::{BOS,EOS,USER,ASSISTANT}};
+    if question.trim().is_empty() || answer.trim().is_empty(){return Err(Error::Shape);}
+    let n=question.len().checked_add(answer.len()).and_then(|n|n.checked_add(4)).ok_or(Error::Budget)?;
+    if n>limit{return Err(Error::Budget);}
+    let mut ids=vec![BOS,USER];
+    ids.extend(question.bytes().map(usize::from));
+    ids.extend([EOS,ASSISTANT]);
+    let start=ids.len();
+    ids.extend(answer.bytes().map(usize::from));
+    ids.push(EOS);
+    let targets=ids.iter().enumerate().skip(1).map(|(i,&id)|if i>=start{Some(id)}else{None}).collect();
+    ids.pop();
+    Ok((ids,targets))
+}
+fn train_instructions(input:&std::path::Path,corpus:&std::path::Path,output:&std::path::Path,epochs:usize)->io::Result<String>{
+    use jarvis_native_reference::{training::FullModelTrainer};
+    const B:usize=8*1024*1024;
+    if !(1..=1000).contains(&epochs){return Err(io::Error::other("Invalid epochs"));}
+    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    let mut trainer=FullModelTrainer::load_checkpoint(input,B,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    let mut data=String::new();
+    std::fs::File::open(corpus)?.take(1024*1024+1).read_to_string(&mut data)?;
+    if data.len()>1024*1024{return Err(io::Error::other("Instruction corpus too large"));}
+    let mut examples=Vec::new();
+    let mut probe=None;
+    for line in data.lines(){
+        let (q,a)=line.split_once('\t').ok_or_else(||io::Error::other("Expected question TAB answer"))?;
+        if a.contains('\t'){return Err(io::Error::other("Unexpected TAB"));}
+        let ex=instruction_example(q,a,trainer.config().max_context).map_err(err)?;
+        if probe.is_none(){probe=Some(q);}
+        examples.push(ex);
+    }
+    let question=probe.ok_or_else(||io::Error::other("Empty instructions"))?;
+    let evaluate=|t:&FullModelTrainer|->io::Result<f64>{
+        let mut sum=0.;let mut count=0usize;
+        for (ids,targets) in &examples{
+            let n=targets.iter().filter(|x|x.is_some()).count();
+            sum+=t.evaluate(ids,targets,B).map_err(err)?.loss as f64*n as f64;count+=n;
+        }
+        Ok(sum/count as f64)
+    };
+    let before=evaluate(&trainer)?;
+    for _ in 0..epochs{for (ids,targets) in &examples{trainer.step(ids,targets,B).map_err(err)?;}}
+    let after=evaluate(&trainer)?;
+    trainer.save_checkpoint(output,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    let restored=FullModelTrainer::load_checkpoint(output,B,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    if restored.steps()!=trainer.steps() || evaluate(&restored)?.to_bits()!=after.to_bits(){return Err(io::Error::other("Checkpoint mismatch"));}
+    // Probe the same role-conditioned prefix used in training.
+    let (ids,targets)=&examples[0];
+    let prefix=targets.iter().position(Option::is_some).ok_or_else(||io::Error::other("Missing target"))?+1;
+    let generated=restored.with_model(|model|jarvis_native_reference::generation::generate_incremental(model,&CpuReference,&ids[..prefix],
+        jarvis_native_reference::generation::GenerationConfig{sampling:Sampling{temperature:0.,top_k:0,top_p:1.,seed:42},max_new_tokens:8,eos:Some(257),forbidden:&[256,258,259,260,261,262],budget:B},&AtomicBool::new(false))).map_err(err)?;
+    let bytes=generated.generated().iter().filter_map(|&id|u8::try_from(id).ok()).collect::<Vec<_>>();
+    Ok(format!("PASS: instruction checkpoint; examples={} steps={} training loss {:.6} -> {:.6}; probe {:?}: {:?}",examples.len(),restored.steps(),before,after,question,String::from_utf8_lossy(&bytes)))
+}
 fn route(line:&str)->(&'static str,&'static str,String){
     if let Some(hex)=line.strip_prefix("GET /api/generate/").and_then(|s|s.strip_suffix(" HTTP/1.1")){return match experiment(hex){Ok(s)=>("200 OK","text/plain; charset=utf-8",s),Err(e)=>("400 Bad Request","text/plain; charset=utf-8",e)};}
     match line{
@@ -261,6 +318,10 @@ fn serve(mut s:TcpStream)->io::Result<()>{
 fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     if !args.is_empty(){
+        if args.len()==5 && args[0]=="train-instructions"{
+            let epochs=args[4].to_str().and_then(|s|s.parse::<usize>().ok()).ok_or_else(||io::Error::other("Invalid epochs"))?;
+            println!("{}",train_instructions(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),std::path::Path::new(&args[3]),epochs)?);return Ok(());
+        }
         if args.len()==6 && args[0]=="train-epochs"{
             let parse=|i:usize|args[i].to_str().and_then(|s|s.parse::<usize>().ok()).ok_or_else(||io::Error::other("Invalid epoch argument"));
             return train_epochs(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),std::path::Path::new(&args[3]),parse(4)?,parse(5)?);
@@ -283,7 +344,7 @@ fn main()->io::Result<()>{
             println!("{}",trained_generate(std::path::Path::new(&args[1]),prompt)?);return Ok(());
         }
         if args.len()==3 && args[0]=="train-resume"{println!("{}",resume_training(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?);return Ok(()); }
-        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE]"));}
+        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS]"));}
         let report=training_experiment(Some(std::path::Path::new(&args[1]))).map_err(|e|io::Error::other(format!("{e:?}")))?;
         println!("{report}");return Ok(());
     }
@@ -391,5 +452,22 @@ mod epoch_tests{
         assert_eq!(load(&last),14);
         assert_eq!(load(&root.join("resume/epoch-0001.jrv")),15);
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod instruction_tests{
+    use super::*;
+    #[test]fn masked_russian(){
+        let (ids,t)=instruction_example("Да?","Да",32).unwrap();
+        assert_eq!(ids.len(),t.len());
+        let p=t.iter().position(Option::is_some).unwrap();
+        assert_eq!(ids[p],260);
+        assert!(t[..p].iter().all(Option::is_none));
+        let answer=t[p..].iter().copied().flatten().collect::<Vec<_>>();
+        let mut expected="Да".bytes().map(usize::from).collect::<Vec<_>>();expected.push(257);
+        assert_eq!(answer,expected);
+        assert!(instruction_example("Да?","Да",4).is_err());
+        assert!(instruction_example("","Да",32).is_err());
     }
 }
