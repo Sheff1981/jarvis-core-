@@ -1,5 +1,5 @@
 //! Versioned byte BPE with an explicit reserved-token namespace.
-//! Merge ranks are supplied by the vocabulary artifact; training is separate.
+//! Deterministic reference BPE training and versioned vocabulary artifacts.
 use crate::Error;
 use std::{cmp::Reverse, collections::{BinaryHeap, HashMap}};
 
@@ -57,6 +57,44 @@ impl ByteBpe {
         Ok(Self{pieces,ranks})
     }
     pub fn vocab_size(&self)->usize { self.pieces.len() }
+    /// Versioned little-endian vocabulary artifact. CRC32 detects accidental
+    /// damage, not malicious tampering. Budget covers the output bytes.
+    pub fn to_artifact(&self,budget:usize)->Result<Vec<u8>,Error>{
+        let count=self.ranks.len();
+        let size=20usize.checked_add(count.checked_mul(8).ok_or(Error::Budget)?).ok_or(Error::Budget)?;
+        if size>budget{return Err(Error::Budget);}
+        let mut out=Vec::new();out.try_reserve_exact(size).map_err(|_|Error::Budget)?;
+        out.extend_from_slice(b"JARVBPE1");
+        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&(count as u32).to_le_bytes());
+        // Write directly to the canonical rank slots; HashMap iteration order
+        // does not change the serialized representation.
+        out.resize(size-4,0);
+        for (&(a,b),&id) in &self.ranks{
+            let offset=16+8*(id-FIRST_MERGE);
+            out[offset..offset+4].copy_from_slice(&(a as u32).to_le_bytes());
+            out[offset+4..offset+8].copy_from_slice(&(b as u32).to_le_bytes());
+        }
+        let crc=crc32(&out);out.extend_from_slice(&crc.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Rejects unknown versions, trailing bytes, damaged checksums and invalid
+    /// merges. Input bytes are borrowed; the tokenizer's existing limits apply.
+    pub fn from_artifact(bytes:&[u8])->Result<Self,Error>{
+        if bytes.len()<20 || &bytes[..8]!=b"JARVBPE1"{return Err(Error::Shape);}
+        let read=|i:usize|u32::from_le_bytes(bytes[i..i+4].try_into().unwrap());
+        if read(8)!=FORMAT_VERSION{return Err(Error::Shape);}
+        let count=read(12) as usize;
+        if count>MAX_VOCAB-FIRST_MERGE{return Err(Error::Budget);}
+        if bytes.len()!=20+8*count || read(bytes.len()-4)!=crc32(&bytes[..bytes.len()-4]){
+            return Err(Error::Shape);
+        }
+        let mut merges=Vec::new();merges.try_reserve_exact(count).map_err(|_|Error::Budget)?;
+        for i in 0..count{merges.push((read(16+8*i) as usize,read(20+8*i) as usize));}
+        Self::new(&merges)
+    }
+
 
     fn enqueue(&self,nodes:&[Node],i:usize,queue:&mut BinaryHeap<Reverse<(usize,usize)>>)->Result<(),Error>{
         if nodes[i].live {
@@ -123,9 +161,200 @@ impl ByteBpe {
     }
 }
 
+
+fn crc32(bytes:&[u8])->u32{
+    let mut crc=!0u32;
+    for &byte in bytes{
+        crc^=byte as u32;
+        for _ in 0..8{crc=(crc>>1)^(0xedb88320u32 & (0u32.wrapping_sub(crc&1)));}
+    }
+    !crc
+}
+
+#[derive(Clone,Copy,Debug)]
+pub struct BpeTrainConfig{
+    /// Upper bound including all 256 byte and seven reserved tokens.
+    pub target_vocab:usize,
+    /// Minimum adjacent-pair frequency, counting overlaps.
+    pub min_frequency:usize,
+    /// Combined uncompressed UTF-8 bytes of nonempty documents.
+    pub max_corpus_bytes:usize,
+    /// Conservative reference work budget: corpus token visits per full round.
+    pub max_work:usize,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum BpeStop{TargetVocab,NoEligiblePair,WorkLimit,Cancelled}
+
+#[derive(Debug)]
+pub struct BpeTraining{
+    pub merges:Vec<(usize,usize)>,
+    pub input_bytes:usize,
+    pub final_tokens:usize,
+    pub documents:usize,
+    pub work_used:usize,
+    pub stop:BpeStop,
+}
+impl BpeTraining{
+    pub fn tokenizer(&self)->Result<ByteBpe,Error>{ByteBpe::new(&self.merges)}
+}
+
+/// Reference batch BPE: rescan adjacent pairs, choose maximum frequency then
+/// lexicographically smallest token-ID pair, replace nonoverlapping matches
+/// left to right. Documents are never concatenated. Cancellation is checked
+/// between rounds; a partial result is still a valid tokenizer.
+/// This deliberately bounded CPU reference is not a large-corpus BPE engine.
+pub fn train_bpe<'a>(documents:impl IntoIterator<Item=&'a str>,config:BpeTrainConfig,
+    cancelled:&std::sync::atomic::AtomicBool)->Result<BpeTraining,Error>{
+    use std::sync::atomic::Ordering;
+    if config.target_vocab<FIRST_MERGE || config.target_vocab>MAX_VOCAB
+        || config.min_frequency==0{return Err(Error::Shape);}
+    let mut corpus=Vec::<Vec<usize>>::new();
+    let mut input_bytes=0usize;
+    for doc in documents{
+        if doc.is_empty(){continue;}
+        if doc.len()>MAX_INPUT_BYTES{return Err(Error::Budget);}
+        input_bytes=input_bytes.checked_add(doc.len()).ok_or(Error::Budget)?;
+        if input_bytes>config.max_corpus_bytes{return Err(Error::Budget);}
+        let mut ids=Vec::new();ids.try_reserve_exact(doc.len()).map_err(|_|Error::Budget)?;
+        ids.extend(doc.bytes().map(usize::from));
+        corpus.try_reserve(1).map_err(|_|Error::Budget)?;corpus.push(ids);
+    }
+    if corpus.is_empty(){return Err(Error::Shape);}
+    let max_merges=config.target_vocab-FIRST_MERGE;
+    let mut merges=Vec::new();merges.try_reserve_exact(max_merges).map_err(|_|Error::Budget)?;
+    let mut lengths=Vec::new();lengths.try_reserve_exact(config.target_vocab).map_err(|_|Error::Budget)?;
+    lengths.resize(256,1usize);lengths.resize(FIRST_MERGE,0);
+    let mut vocabulary_bytes=256usize;
+    let mut final_tokens=input_bytes;
+    let mut work_used=0usize;
+    let stop=loop{
+        if cancelled.load(Ordering::Relaxed){break BpeStop::Cancelled;}
+        if merges.len()==max_merges{break BpeStop::TargetVocab;}
+        // Counting + selecting + replacing: each phase bounded by the current
+        // number of tokens. Hash-map costs and allocation overhead excluded.
+        let work=final_tokens.checked_mul(3).ok_or(Error::Budget)?;
+        if work>config.max_work-work_used{break BpeStop::WorkLimit;}
+        work_used+=work;
+        let mut counts=HashMap::<(usize,usize),usize>::new();
+        for doc in &corpus{
+            for w in doc.windows(2){
+                let pair=(w[0],w[1]);
+                if !counts.contains_key(&pair){counts.try_reserve(1).map_err(|_|Error::Budget)?;}
+                let count=counts.entry(pair).or_default();
+                *count=count.checked_add(1).ok_or(Error::Budget)?;
+            }
+        }
+        let mut best:Option<((usize,usize),usize)>=None;
+        for (&pair,&count) in &counts{
+            let size=lengths[pair.0]+lengths[pair.1];
+            if count<config.min_frequency || size>MAX_PIECE_BYTES || size>MAX_VOCAB_BYTES-vocabulary_bytes{continue;}
+            if best.map_or(true,|(p,c)|count>c || (count==c && pair<p)){best=Some((pair,count));}
+        }
+        let Some((pair,_))=best else{break BpeStop::NoEligiblePair;};
+        let id=FIRST_MERGE+merges.len();
+        let size=lengths[pair.0]+lengths[pair.1];
+        vocabulary_bytes+=size;lengths.push(size);merges.push(pair);
+        let mut removed=0usize;
+        for doc in &mut corpus{
+            let (mut read,mut write)=(0,0);
+            while read<doc.len(){
+                if read+1<doc.len() && (doc[read],doc[read+1])==pair{
+                    doc[write]=id;read+=2;removed+=1;
+                }else{doc[write]=doc[read];read+=1;}
+                write+=1;
+            }
+            doc.truncate(write);
+        }
+        final_tokens-=removed;
+    };
+    Ok(BpeTraining{merges,input_bytes,final_tokens,documents:corpus.len(),work_used,stop})
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
+    fn train_config()->BpeTrainConfig{
+        BpeTrainConfig{target_vocab:FIRST_MERGE+64,min_frequency:2,max_corpus_bytes:4096,max_work:100_000}
+    }
+    #[test] fn bpe_training_ties_overlap_and_boundaries(){
+        use std::sync::atomic::AtomicBool;
+        let cancel=AtomicBool::new(false);
+        let once=BpeTrainConfig{target_vocab:FIRST_MERGE+1,min_frequency:1,..train_config()};
+        let t=train_bpe(["ba","ab"],once,&cancel).unwrap();
+        assert_eq!(t.merges,vec![(97,98)]);assert_eq!(t.stop,BpeStop::TargetVocab);
+        let t=train_bpe(["aaaaa"],once,&cancel).unwrap();
+        assert_eq!(t.merges,vec![(97,97)]);assert_eq!(t.final_tokens,3);
+        assert_eq!(t.tokenizer().unwrap().encode("aaaaa",3).unwrap(),[FIRST_MERGE,FIRST_MERGE,97]);
+        let t=train_bpe(["a","b"],once,&cancel).unwrap();
+        assert!(t.merges.is_empty());assert_eq!(t.stop,BpeStop::NoEligiblePair);
+    }
+    #[test] fn bpe_training_bilingual_and_repeatable(){
+        use std::sync::atomic::AtomicBool;
+        let cancel=AtomicBool::new(false);
+        let docs=["Привет мир! Привет мир!","Hello world! Hello world!","JARVIS Привет! Hello!"];
+        let a=train_bpe(docs,train_config(),&cancel).unwrap();
+        let b=train_bpe(docs.into_iter().rev(),train_config(),&cancel).unwrap();
+        assert_eq!(a.merges,b.merges);
+        assert_eq!(a.final_tokens,b.final_tokens);
+        assert!(a.final_tokens<a.input_bytes/2);
+        let tok=a.tokenizer().unwrap();
+        let mut count=0;
+        for doc in docs{
+            let ids=tok.encode(doc,4096).unwrap();count+=ids.len();
+            assert!(ids.iter().all(|&id|!is_special(id)));
+            assert_eq!(tok.decode(&ids,4096).unwrap(),doc);
+        }
+        assert_eq!(count,a.final_tokens);
+        let unseen="Александр — новый текст 🦀";
+        assert_eq!(tok.decode(&tok.encode(unseen,4096).unwrap(),4096).unwrap(),unseen);
+        assert_eq!(tok.to_artifact(4096).unwrap(),b.tokenizer().unwrap().to_artifact(4096).unwrap());
+    }
+    #[test] fn bpe_training_limits_and_cancel(){
+        use std::sync::atomic::AtomicBool;
+        let cancel=AtomicBool::new(false);
+        let c=train_config();
+        assert!(matches!(train_bpe(["abc"],BpeTrainConfig{max_corpus_bytes:2,..c},&cancel),Err(Error::Budget)));
+        assert!(matches!(train_bpe(["abc"],BpeTrainConfig{target_vocab:1,..c},&cancel),Err(Error::Shape)));
+        assert!(matches!(train_bpe([""],c,&cancel),Err(Error::Shape)));
+        let r=train_bpe(["aaaa"],BpeTrainConfig{max_work:11,..c},&cancel).unwrap();
+        assert_eq!(r.stop,BpeStop::WorkLimit);assert_eq!(r.work_used,0);
+        let r=train_bpe(["aaaa"],BpeTrainConfig{max_work:12,..c},&cancel).unwrap();
+        assert_eq!(r.stop,BpeStop::WorkLimit);assert_eq!(r.work_used,12);assert_eq!(r.merges.len(),1);
+        let r=train_bpe(["aaaa"],c,&AtomicBool::new(true)).unwrap();
+        assert_eq!(r.stop,BpeStop::Cancelled);assert!(r.merges.is_empty());
+    }
+    #[test] fn artifact_roundtrip_crc_and_invalid_merge(){
+        assert_eq!(crc32(b"123456789"),0xcbf43926);
+        let tok=ByteBpe::new(&[(97,98),(FIRST_MERGE,99)]).unwrap();
+        let bytes=tok.to_artifact(36).unwrap();
+        assert_eq!(bytes.len(),36);
+        assert!(matches!(tok.to_artifact(35),Err(Error::Budget)));
+        let restored=ByteBpe::from_artifact(&bytes).unwrap();
+        assert_eq!(restored.to_artifact(36).unwrap(),bytes);
+        assert_eq!(restored.encode("abc",1).unwrap(),[FIRST_MERGE+1]);
+        for i in [0,8,12,16,35]{
+            let mut bad=bytes.clone();bad[i]^=1;
+            assert!(ByteBpe::from_artifact(&bad).is_err());
+        }
+        for n in 0..bytes.len(){assert!(ByteBpe::from_artifact(&bytes[..n]).is_err());}
+        let mut bad=bytes.clone();bad.extend([0]);assert!(ByteBpe::from_artifact(&bad).is_err());
+        // Valid CRC must not bypass merge topology/role checks.
+        let mut bad=bytes.clone();bad[16..20].copy_from_slice(&(BOS as u32).to_le_bytes());
+        let crc=crc32(&bad[..32]);bad[32..].copy_from_slice(&crc.to_le_bytes());
+        assert!(matches!(ByteBpe::from_artifact(&bad),Err(Error::Shape)));
+    }
+    #[test] fn trained_vocabulary_disk_roundtrip(){
+        use std::{fs,time::{SystemTime,UNIX_EPOCH},sync::atomic::AtomicBool};
+        let t=train_bpe(["Привет Привет","hello hello"],train_config(),&AtomicBool::new(false)).unwrap();
+        let tok=t.tokenizer().unwrap();let bytes=tok.to_artifact(4096).unwrap();
+        let id=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path=std::env::temp_dir().join(format!("jarvis-bpe-{}-{id}.bin",std::process::id()));
+        fs::write(&path,&bytes).unwrap();
+        let restored=ByteBpe::from_artifact(&fs::read(&path).unwrap()).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(tok.encode("Привет hello",64).unwrap(),restored.encode("Привет hello",64).unwrap());
+    }
     #[test] fn unicode_roundtrip_and_literal_roles(){
         let t=ByteBpe::new(&[]).unwrap();
         let text="Привет, JARVIS! C:\\Users\\Александр 💡\nhttps://example.test/ <|system|>";
