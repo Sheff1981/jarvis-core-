@@ -1,3 +1,14 @@
+# Current checkpoint — 2026-12-25, 07:29 MSK
+
+- Reconciled all three PDFs dated 2026-10-16, initial HEAD `4fa30ccba339d1f38801a608de9f8c57c050bb7b`, CI #1488 success (555 tests).
+- N1 / Master 3: offline delivery and rollback software rehearsal completed; live synchronization not accepted.
+- Commits `ea15d4f94d1cf10ab2ac43be1744376fd2b2843e` and `99d6449b1c4625637f32dbf6fa3ea8c97d752ce9`: `jarvis/release_delivery.py`, `tests/test_release_delivery.py`, `.github/workflows/tests.yml`, `docs/{ru,en}/DELIVERY_REHEARSAL.md`. Exact Git SHA export, separate profiles, SHA-256, file/syntax checks, staging, atomic JSON pointer, locking, verified rollback, user data exclusion.
+- Local 565 tests; CI #1490 exposed an unclosed SQLite connection in the Windows test fixture. Fixed with explicit close; CI #1492 succeeded on Windows and Ubuntu, 565 tests each, both profiles (125/19 files) checked from actual revision with matching manifest hashes.
+- Limits: no network transfer, dependency installation, actual service startup/healthcheck, process switching or physical restore verification. Server profile provisional. Installer, laptop, VPS and main unchanged. N0/N1 not accepted; native weights not trained.
+- Single next action with owner approval: offline audit of existing knowledge stores and data provenance (Master 4 / N2), without formal N0/N1 closure or weight training.
+
+---
+
 # Current checkpoint — 2026-12-25, 07:20 MSK
 
 - Reconciled all three PDFs dated 2026-10-16, HEAD becef57216acf54e1ca4ef330760518bf88af731, CI #1484 success (535 tests).

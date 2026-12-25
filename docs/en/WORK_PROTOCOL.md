@@ -24,3 +24,6 @@ Do not build a JARVIS EXE installer. Install, update, run and diagnose JARVIS vi
 
 ## N1 (2026-12-25)
 Regression reference: 555 tests. Audit and SQLite snapshots only on authorized local data; do not commit configs/secrets/snapshots. Live acceptance is separate.
+
+## N1 — delivery (2026-12-25)
+Regression reference: 565 tests. Exact SHA, trusted manifest hash, separate data and isolated rehearsal only. Do not equate syntax checks with service execution or CI with device acceptance.
