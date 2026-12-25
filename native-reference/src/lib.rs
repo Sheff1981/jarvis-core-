@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 pub mod tensor;
+pub mod storage;
 const LIMIT: usize = 1 << 20;
 #[derive(Debug, PartialEq)]
 pub enum Error { Shape, Budget, NonFinite }
