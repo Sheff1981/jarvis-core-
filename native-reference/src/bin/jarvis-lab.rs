@@ -556,6 +556,7 @@ fn benchmark_validate(path:&std::path::Path,label:&str,train:&str,test:&str)->io
     let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
     let mut report=format!("{label} benchmark v1; checkpoint steps: {}\n",t.steps());
     let mut correct=0;let mut total=0;let mut valid=0;let mut ended=0;
+    let mut intermediate=0;let mut final_step=0;
     for line in test.lines(){
         let (q,a)=line.split_once('\t').ok_or_else(||io::Error::other("Expected TSV"))?;
         let (ids,targets)=bpe_instruction(&tok,q,a,128).map_err(err)?;
@@ -567,7 +568,13 @@ fn benchmark_validate(path:&std::path::Path,label:&str,train:&str,test:&str)->io
         let ok=eos && bytes==a.as_bytes();
         correct+=usize::from(ok);total+=1;valid+=usize::from(utf8);ended+=usize::from(eos);
         report.push_str(&format!("Question: {q}\nExpected: {a}\nGenerated: {:?}\n{}\n",String::from_utf8_lossy(&bytes),if ok{"PASS"}else{"FAIL"}));
+        if label=="Math"{
+            let (first,last)=math_step_matches(a,&bytes);
+            intermediate+=usize::from(first);final_step+=usize::from(last && eos);
+            report.push_str(&format!("Intermediate: {}; Final step: {}\n",if first{"PASS"}else{"FAIL"},if last && eos{"PASS"}else{"FAIL"}));
+        }
     }
+    if label=="Math"{report.push_str(&format!("Intermediate exact: {intermediate}/{total}; Final step exact with EOS: {final_step}/{total}\n"));}
     let passed=correct==total;
     report.push_str(&format!("{}: exact {correct}/{total}; UTF-8 {valid}/{total}; EOS {ended}/{total}\n",if passed{"PASS"}else{"FAIL"}));
     Ok((report,passed))
@@ -645,9 +652,9 @@ fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     let bundle=if args.len()==2 && args[0]=="dialogue-serve"{Some(load_dialogue_bundle(std::path::Path::new(&args[1]))?)}else{None};
     if !args.is_empty() && bundle.is_none(){
-        if args.len()==2 && (args[0]=="knowledge-validate" || args[0]=="reasoning-validate"){
+        if args.len()==2 && (args[0]=="knowledge-validate" || args[0]=="reasoning-validate" || args[0]=="math-validate"){
             let path=std::path::Path::new(&args[1]);
-            let (report,passed)=if args[0]=="knowledge-validate"{knowledge_validate(path)?}else{benchmark_validate(path,"Reasoning",include_str!("../../corpora/reasoning-ru-v1/train.tsv"),include_str!("../../corpora/reasoning-ru-v1/test.tsv"))?};
+            let (report,passed)=if args[0]=="knowledge-validate"{knowledge_validate(path)?}else if args[0]=="math-validate"{benchmark_validate(path,"Math",include_str!("../../corpora/math-ru-v1/train.tsv"),include_str!("../../corpora/math-ru-v1/test.tsv"))?}else{benchmark_validate(path,"Reasoning",include_str!("../../corpora/reasoning-ru-v1/train.tsv"),include_str!("../../corpora/reasoning-ru-v1/test.tsv"))?};
             println!("{report}");
             if !passed{return Err(io::Error::other("Benchmark exact-match gate failed"));}
             return Ok(());
@@ -862,4 +869,19 @@ fn chat_requires_loaded_model(){assert_eq!(chat_route("GET /api/chat/6869 HTTP/1
 #[test]
 fn reasoning_split_is_disjoint(){
     assert_eq!(dialogue_corpus_check(include_str!("../../corpora/reasoning-ru-v1/train.tsv"),include_str!("../../corpora/reasoning-ru-v1/test.tsv"),4096).unwrap(),(24,9));
+}
+
+fn math_step_matches(expected:&str,generated:&[u8])->(bool,bool){
+    let Some((a,b))=expected.split_once("; ") else{return (false,false);};
+    let Ok(text)=std::str::from_utf8(generated) else{return (false,false);};
+    let Some((x,y))=text.split_once("; ") else{return (false,false);};
+    (a==x,b==y)
+}
+#[test]
+fn math_benchmark_checks_steps(){
+    assert_eq!(math_step_matches("2*3=6; 6+1=7.",b"2*3=6; 6+1=8."),(true,false));
+    assert_eq!(math_step_matches("2*3=6; 6+1=7.",b"2*3=5; 6+1=7."),(false,true));
+    assert_eq!(math_step_matches("2*3=6; 6+1=7.",b"7"),(false,false));
+    assert_eq!(math_step_matches("2*3=6; 6+1=7.",b"2*3=6; 6+1=7."),(true,true));
+    assert_eq!(dialogue_corpus_check(include_str!("../../corpora/math-ru-v1/train.tsv"),include_str!("../../corpora/math-ru-v1/test.tsv"),4096).unwrap(),(40,10));
 }
