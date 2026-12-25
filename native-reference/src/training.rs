@@ -243,6 +243,46 @@ impl FullModelTrainer{
         Ok(FullStep{metrics:grad.metrics,step:self.steps,gradient_norm,gradient_scale})
     }
 
+
+    /// Accumulate token-weighted microbatch gradients at unchanged weights,
+    /// then clip once and commit one AdamW update. Numeric scratch only.
+    pub fn step_batch(&mut self,batch:&[crate::corpus::TrainingWindow],budget:usize)->Result<FullStep,Error>{
+        if batch.is_empty(){return Err(Error::Shape);}
+        let accum_bytes=self.elements.checked_mul(8).ok_or(Error::Budget)?;
+        let scratch=budget.checked_sub(accum_bytes).ok_or(Error::Budget)?;
+        if scratch<self.elements.checked_mul(24).ok_or(Error::Budget)?{return Err(Error::Budget);}
+        let mut sums:Vec<Vec<f64>>=Vec::new();
+        sums.try_reserve_exact(self.weights.len()).map_err(|_|Error::Budget)?;
+        for w in &self.weights{sums.push(zeros(w.shape().elements())?);}
+        let (mut loss,mut accuracy,mut count)=(0.0,0.0,0usize);
+        for window in batch{
+            let grad=self.with_model(|model|model.loss_backward(&window.inputs,&window.targets,scratch))?;
+            let n=grad.metrics.supervised_tokens;
+            count=count.checked_add(n).ok_or(Error::Budget)?;
+            loss+=grad.metrics.loss*n as f64;
+            accuracy+=grad.metrics.accuracy*n as f64;
+            let mut tensors=vec![&grad.embedding];
+            for layer in &grad.blocks{tensors.extend(layer.tensors());}
+            tensors.extend([&grad.final_norm,&grad.head]);
+            if tensors.len()!=sums.len(){return Err(Error::Shape);}
+            for ((sum,g),w) in sums.iter_mut().zip(tensors).zip(&self.weights){
+                if g.shape()!=w.shape(){return Err(Error::Shape);}
+                for (a,&v) in sum.iter_mut().zip(f32_values(g)?){*a+=v as f64*n as f64;if !a.is_finite(){return Err(Error::NonFinite);}}
+            }
+        }
+        if count==0 || !loss.is_finite() || !accuracy.is_finite(){return Err(Error::NonFinite);}
+        let mut gradients=Vec::new();
+        gradients.try_reserve_exact(self.weights.len()).map_err(|_|Error::Budget)?;
+        for (sum,w) in sums.into_iter().zip(&self.weights){
+            let mut values=zeros::<f32>(sum.len())?;
+            for (v,s) in values.iter_mut().zip(sum){*v=(s/count as f64) as f32;}
+            gradients.push(Tensor::from_f32(w.shape().clone(),values,w.shape().bytes(4)?)?);
+        }
+        let refs=gradients.iter().collect::<Vec<_>>();
+        let (gradient_norm,gradient_scale)=self.apply_gradients(&refs,budget)?;
+        Ok(FullStep{metrics:Metrics{loss:loss/count as f64,accuracy:accuracy/count as f64,supervised_tokens:count},step:self.steps,gradient_norm,gradient_scale})
+    }
+
     fn apply_gradients(&mut self,gradients:&[&Tensor],budget:usize)->Result<(f64,f64),Error>{
         if gradients.len()!=self.weights.len(){return Err(Error::Shape);}
         let mut sum=0.0;
