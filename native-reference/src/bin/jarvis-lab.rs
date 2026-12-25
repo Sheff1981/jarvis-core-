@@ -343,7 +343,7 @@ fn dialogue_trainer(vocab:usize)->Result<jarvis_native_reference::training::Full
         let dims=p.shape.iter().map(|&x|x as usize).collect::<Vec<_>>();
         weights.push(Tensor::from_f32(Shape::new(&dims)?,v,B)?);
     }
-    let trainer=FullModelTrainer::new(ModelConfig{block:BlockConfig{heads:4,epsilon:1e-5},max_context:128},weights,AdamWConfig{learning_rate:0.001,beta1:0.9,beta2:0.999,epsilon:1e-8,weight_decay:0.,clip_norm:Some(1.)},B)?;
+    let trainer=FullModelTrainer::new(ModelConfig{block:BlockConfig{heads:4,epsilon:1e-5},max_context:512},weights,AdamWConfig{learning_rate:0.001,beta1:0.9,beta2:0.999,epsilon:1e-8,weight_decay:0.,clip_norm:Some(1.)},B)?;
     Ok(trainer)
 }
 fn decode_dialogue_tokens(tok:&ByteBpe,ids:&[usize])->Result<Vec<u8>,jarvis_native_reference::Error>{
@@ -412,9 +412,9 @@ fn train_cognitive(epochs:usize,output:Option<&std::path::Path>,unified:bool)->i
     for data in [train,validation,test] {
         for line in data.lines(){
             let (q,a)=line.split_once('\t').unwrap();
-            let (ids,targets)=bpe_instruction(&tok,q,a,128).map_err(err)?;
+            let (ids,targets)=bpe_instruction(&tok,q,a,512).map_err(err)?;
             let prefix=targets.iter().position(Option::is_some).unwrap()+1;
-            if prefix+48>128 || ids.len()+1-prefix>48{return Err(io::Error::other(format!("Example exceeds generation budget: {q}")));}
+            if prefix+48>512 || ids.len()+1-prefix>48{return Err(io::Error::other(format!("Example exceeds generation budget: {q}")));}
         }
     }
     let mut t=dialogue_trainer(tok.vocab_size()).map_err(err)?;
@@ -422,7 +422,7 @@ fn train_cognitive(epochs:usize,output:Option<&std::path::Path>,unified:bool)->i
         let mut sum=0.;let mut count=0;
         for line in data.lines(){
             let (q,a)=line.split_once('\t').ok_or_else(||io::Error::other("TSV"))?;
-            let (ids,targets)=bpe_instruction(&tok,q,a,128).map_err(err)?;
+            let (ids,targets)=bpe_instruction(&tok,q,a,512).map_err(err)?;
             let n=targets.iter().flatten().count();
             sum+=t.evaluate(&ids,&targets,B).map_err(err)?.loss as f64*n as f64;count+=n;
         }
@@ -443,7 +443,7 @@ fn train_cognitive(epochs:usize,output:Option<&std::path::Path>,unified:bool)->i
         }
         for line in rows {
         let (q,a)=line.split_once('\t').unwrap();
-        let (ids,targets)=bpe_instruction(&tok,q,a,128).map_err(err)?;
+        let (ids,targets)=bpe_instruction(&tok,q,a,512).map_err(err)?;
         let step=t.step(&ids,&targets,B).map_err(err)?;
         if !step.gradient_norm.is_finite(){return Err(io::Error::other("Nonfinite gradient"));}
         max_gradient=max_gradient.max(step.gradient_norm);
@@ -467,7 +467,7 @@ fn train_cognitive(epochs:usize,output:Option<&std::path::Path>,unified:bool)->i
         let mut distinct=std::collections::BTreeSet::new();
         for line in data.lines(){
             let (q,a)=line.split_once('\t').unwrap();
-            let (ids,targets)=bpe_instruction(&tok,q,a,128).map_err(err)?;
+            let (ids,targets)=bpe_instruction(&tok,q,a,512).map_err(err)?;
             let prefix=targets.iter().position(Option::is_some).unwrap()+1;
             let g=t.with_model(|model|generate_incremental(model,&CpuReference,&ids[..prefix],GenerationConfig{sampling:Sampling{temperature:0.,top_k:0,top_p:1.,seed:42},max_new_tokens:48,eos:Some(257),forbidden:&[256,258,259,260,261,262],budget:B},&AtomicBool::new(false))).map_err(err)?;
             let bytes=decode_dialogue_tokens(&tok,g.generated()).map_err(err)?;
@@ -617,7 +617,7 @@ fn dialogue_answer(tok:&ByteBpe,t:&jarvis_native_reference::training::FullModelT
     let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
     if q.trim().is_empty() || q.len()>1024{return Err(io::Error::other("Invalid question"));}
     let mut ids=vec![BOS,USER];
-    ids.extend(tok.encode(q,76).map_err(err)?);
+    ids.extend(tok.encode(q,t.config().max_context.saturating_sub(52)).map_err(err)?);
     ids.extend([EOS,ASSISTANT]);
     let g=t.with_model(|model|generate_incremental(model,&CpuReference,&ids,GenerationConfig{sampling:Sampling{temperature:0.,top_k:0,top_p:1.,seed:42},max_new_tokens:48,eos:Some(EOS),forbidden:&[256,258,259,260,261,262],budget:DIALOGUE_BUDGET},&AtomicBool::new(false))).map_err(err)?;
     String::from_utf8(decode_dialogue_tokens(tok,g.generated()).map_err(err)?).map_err(io::Error::other)
