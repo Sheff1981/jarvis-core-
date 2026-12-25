@@ -5,10 +5,10 @@ import urllib.error
 import urllib.request
 
 
-def snapshot():
+def snapshot(*, probe_ollama=True):
     data = {"platform": platform.system(), "cpu_count": os.cpu_count(),
             "ram_total_bytes": None, "ram_available_bytes": None,
-            "ollama": "offline"}
+            "ollama": "offline" if probe_ollama else "not_checked"}
     if os.name == "nt":
         try:
             import ctypes
@@ -33,6 +33,8 @@ def snapshot():
             data["ram_available_bytes"] = page * os.sysconf("SC_AVPHYS_PAGES")
         except (ValueError, OSError, AttributeError):
             pass
+    if not probe_ollama:
+        return data
     try:
         with urllib.request.urlopen("http://127.0.0.1:11434/api/version", timeout=0.35) as response:
             if response.status == 200:
