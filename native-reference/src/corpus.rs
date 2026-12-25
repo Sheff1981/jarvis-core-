@@ -150,3 +150,44 @@ mod disk_tests{
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+ /// Provenance is supplied by the importer; it is not proof of licensing.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct Provenance {
+    pub source:String,pub author:String,pub license:String,pub language:String,pub discipline:String,
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct DocumentManifest {
+    pub provenance:Provenance,pub bytes:u64,pub sha256:[u8;32],
+}
+impl DocumentManifest {
+    pub fn new(text:&str,provenance:Provenance)->io::Result<Self>{
+        for field in [&provenance.source,&provenance.author,&provenance.license,&provenance.language,&provenance.discipline]{
+            if field.trim().is_empty() || field.len()>4096 || field.chars().any(char::is_control){
+                return Err(io::Error::other("Invalid provenance field"));
+            }
+        }
+        if text.trim().is_empty(){return Err(io::Error::other("Empty document"));}
+        Ok(Self{provenance,bytes:text.len() as u64,sha256:crate::training::checkpoint::sha256(text.as_bytes())})
+    }
+    pub fn verify(&self,text:&str)->bool{
+        self.bytes==text.len() as u64 && self.sha256==crate::training::checkpoint::sha256(text.as_bytes())
+    }
+    pub fn to_tsv(&self)->String{
+        let p=&self.provenance;
+        let hash=self.sha256.iter().map(|b|format!("{b:02x}")).collect::<String>();
+        format!("JRVPROV1\t{}\t{}\t{}\t{}\t{}\t{}\t{}",self.bytes,hash,p.source,p.author,p.license,p.language,p.discipline)
+    }
+}
+#[cfg(test)]
+mod provenance_tests{
+    use super::*;
+    fn provenance()->Provenance{Provenance{source:"local:test".into(),author:"Test author".into(),license:"CC0-1.0".into(),language:"ru".into(),discipline:"physics".into()}}
+    #[test] fn integrity_and_metadata(){
+        let m=DocumentManifest::new("abc",provenance()).unwrap();
+        assert!(m.verify("abc"));assert!(!m.verify("abd"));
+        assert!(m.to_tsv().contains("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        let mut p=provenance();p.license.clear();
+        assert!(DocumentManifest::new("abc",p).is_err());
+    }
+}
