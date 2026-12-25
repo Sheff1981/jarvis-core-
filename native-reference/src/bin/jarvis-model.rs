@@ -1,0 +1,49 @@
+#![forbid(unsafe_code)]
+use jarvis_native_reference::{parameters::{DecoderLayout,DType},memory_planner,checkpoint};
+use std::path::Path;
+const HELP:&str="jarvis-model plan <tiny|billion> <chunk-MiB>\njarvis-model init <tiny|billion> <chunk-MiB> <path> <seed>\njarvis-model verify <tiny|billion> <chunk-MiB> <path>";
+fn run(args:&[String])->Result<(),String>{
+    if args.len()==1 && args[0]=="--help"{println!("{HELP}");return Ok(());}
+    let command=args.first().map(String::as_str).ok_or(HELP)?;
+    let count=match command{"plan"=>3,"init"=>5,"verify"=>4,_=>return Err(HELP.into())};
+    if args.len()!=count{return Err(HELP.into());}
+    let layout=match args[1].as_str(){
+        "tiny"=>DecoderLayout{vocab:256,hidden:32,heads:4,layers:2,ff:64},
+        "billion"=>DecoderLayout::BILLION,
+        _=>return Err("unknown profile".into()),
+    };
+    let mib=args[2].parse::<u64>().map_err(|_|"invalid chunk budget")?;
+    if !(1..=64).contains(&mib){return Err("chunk budget must be 1..64 MiB".into());}
+    let budget=mib*1024*1024;
+    let reg=layout.registry(DType::F32,u64::MAX).map_err(|e|format!("{e:?}"))?;
+    let plan=memory_planner::plan(&reg,budget,0).map_err(|e|format!("{e:?}"))?;
+    println!("parameters={} weight_bytes={} chunks={} peak_payload_bytes={}",reg.elements(),reg.bytes(),plan.chunks,plan.peak_payload_bytes);
+    match command{
+        "init"=>{
+            let seed=args[4].parse::<u64>().map_err(|_|"invalid seed")?;
+            let path=Path::new(&args[3]);
+            if path.exists(){return Err("destination exists; choose a new path".into());}
+            checkpoint::materialize_decoder(path,&reg,budget,seed).map_err(|e|e.to_string())?;
+            println!("PASS initialized");
+        },
+        "verify"=>{
+            checkpoint::verify_decoder_file(Path::new(&args[3]),&reg,budget).map_err(|e|e.to_string())?;
+            println!("PASS verified");
+        },
+        _=>{},
+    }
+    Ok(())
+}
+fn main()->std::process::ExitCode{
+    match run(&std::env::args().skip(1).collect::<Vec<_>>()){
+        Ok(())=>std::process::ExitCode::SUCCESS,
+        Err(e)=>{eprintln!("FAIL: {e}");std::process::ExitCode::FAILURE}
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn args(s:&[&str])->Vec<String>{s.iter().map(|x|x.to_string()).collect()}
+    #[test]fn plans(){for profile in ["tiny","billion"]{assert!(run(&args(&["plan",profile,"48"])).is_ok());}}
+    #[test]fn rejects(){for s in [&["plan","tiny","0"][..],&["plan","bad","1"],&["init","tiny","1"],&["plan","tiny","65"]]{assert!(run(&args(s)).is_err());}}
+}
