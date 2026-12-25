@@ -1,3 +1,4 @@
+from contextlib import closing
 import shutil
 import sqlite3
 import subprocess
@@ -69,7 +70,7 @@ class ReleaseDeliveryTests(unittest.TestCase):
 
     def test_reopen_rollback_and_private_db(self):
         db = self.root_test / "private.sqlite"
-        with sqlite3.connect(db) as connection:
+        with closing(sqlite3.connect(db)) as connection, connection:
             connection.execute("CREATE TABLE notes (value TEXT)")
             connection.execute("INSERT INTO notes VALUES ('synthetic')")
         before = db.read_bytes()
