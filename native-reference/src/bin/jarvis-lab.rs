@@ -367,13 +367,18 @@ mod dialogue_bpe_regression {
     }
 }
 fn dialogue_trial(epochs:usize)->io::Result<String>{
+    dialogue_generalization(epochs)
+}
+fn dialogue_generalization(epochs:usize)->io::Result<String>{
     use jarvis_native_reference::generation::{generate_incremental,GenerationConfig};
     const B:usize=8*1024*1024;
     if !(1..=100).contains(&epochs){return Err(io::Error::other("Epochs must be 1..100"));}
     let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
-    let train=include_str!("../../corpora/dialogue-ru/train.tsv");
-    let validation=include_str!("../../corpora/dialogue-ru/validation.tsv");
+    let train=include_str!("../../corpora/dialogue-ru-v2/train.tsv");
+    let validation=include_str!("../../corpora/dialogue-ru-v2/validation.tsv");
+    let test=include_str!("../../corpora/dialogue-ru-v2/test.tsv");
     dialogue_corpus_check(train,validation,128)?;
+    dialogue_corpus_check(&format!("{train}\n{validation}"),test,128)?;
     use jarvis_native_reference::tokenizer::{train_bpe,BpeTrainConfig,ByteBpe};
     let docs=train.lines().flat_map(|line|{let (q,a)=line.split_once('\t').unwrap();[q,a]});
     let learned=train_bpe(docs,BpeTrainConfig{target_vocab:512,min_frequency:2,max_corpus_bytes:1024*1024,max_work:10_000_000},&AtomicBool::new(false)).map_err(err)?;
@@ -391,16 +396,31 @@ fn dialogue_trial(epochs:usize)->io::Result<String>{
         Ok(sum/count as f64)
     };
     let before=evaluate(&t,train)?;let vb=evaluate(&t,validation)?;
+    let mut best_loss=vb;
+    let mut best_epoch=0;
+    let mut best=t.checkpoint_bytes(B).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    let mut completed=0;
     for epoch in 0..epochs{
         let rows=train.lines().collect::<Vec<_>>();
         for i in 0..rows.len(){let line=rows[(i+epoch)%rows.len()];
         let (q,a)=line.split_once('\t').unwrap();
         let (ids,targets)=bpe_instruction(&tok,q,a,128).map_err(err)?;
         t.step(&ids,&targets,B).map_err(err)?;
-    }}
+        }
+        completed=epoch+1;
+        let loss=evaluate(&t,validation)?;
+        if loss<best_loss {
+            best_loss=loss;
+            best_epoch=completed;
+            best=t.checkpoint_bytes(B).map_err(|e|io::Error::other(format!("{e:?}")))?;
+        }
+        if completed-best_epoch>=5 {break;}
+    }
+    t=jarvis_native_reference::training::FullModelTrainer::from_checkpoint(&best,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
     let after=evaluate(&t,train)?;let va=evaluate(&t,validation)?;
     let mut report=format!("BPE vocabulary: {}\nBPE corpus bytes: {} -> {} tokens\nTraining steps: {}\nTrain loss: {before:.6} -> {after:.6}\nValidation loss: {vb:.6} -> {va:.6}\n",tok.vocab_size(),learned.input_bytes,learned.final_tokens,t.steps());
-    for (label,data) in [("training",train),("held-out",validation)]{
+    report.push_str(&format!("Completed epochs: {completed}; selected epoch: {best_epoch}\n"));
+    for (label,data) in [("training",train),("validation",validation),("held-out",test)]{
         let mut correct=0;let mut total=0;let mut valid=0;
         for line in data.lines(){
             let (q,a)=line.split_once('\t').unwrap();
