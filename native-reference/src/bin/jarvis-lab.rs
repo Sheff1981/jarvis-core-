@@ -309,10 +309,24 @@ fn read_dialogue_corpus(path:&std::path::Path)->io::Result<String>{
     if s.len()>1024*1024{return Err(io::Error::other("Corpus exceeds 1 MiB"));}
     Ok(s)
 }
-fn dialogue_trainer()->Result<jarvis_native_reference::training::FullModelTrainer,jarvis_native_reference::Error>{
+fn bpe_instruction(tok:&ByteBpe,q:&str,a:&str,limit:usize)->Result<(Vec<usize>,Vec<Option<usize>>),jarvis_native_reference::Error>{
+    use jarvis_native_reference::{Error,tokenizer::{BOS,EOS,USER,ASSISTANT}};
+    if q.trim().is_empty() || a.trim().is_empty(){return Err(Error::Shape);}
+    let mut ids=vec![BOS,USER];
+    ids.extend(tok.encode(q,limit)?);
+    ids.extend([EOS,ASSISTANT]);
+    let start=ids.len();
+    ids.extend(tok.encode(a,limit)?);
+    ids.push(EOS);
+    if ids.len()>limit{return Err(Error::Budget);}
+    let targets=ids.iter().enumerate().skip(1).map(|(i,&id)|if i>=start{Some(id)}else{None}).collect();
+    ids.pop();
+    Ok((ids,targets))
+}
+fn dialogue_trainer(vocab:usize)->Result<jarvis_native_reference::training::FullModelTrainer,jarvis_native_reference::Error>{
     use jarvis_native_reference::{training::{FullModelTrainer,AdamWConfig},language::ModelConfig,transformer::BlockConfig,storage::Tensor,tensor::Shape,initializer::{fill_decoder},Error};
     const B:usize=8*1024*1024;
-    let layout=DecoderLayout{vocab:263,hidden:16,heads:2,layers:1,ff:32};
+    let layout=DecoderLayout{vocab:vocab as u64,hidden:16,heads:2,layers:1,ff:32};
     let reg=layout.registry(DType::F32,B as u64).map_err(|_|Error::Shape)?;
     let names=["embedding","layers.0000.attention_norm","layers.0000.q","layers.0000.k","layers.0000.v","layers.0000.o","layers.0000.ffn_norm","layers.0000.gate","layers.0000.up","layers.0000.down","final_norm","head"];
     let mut weights=Vec::new();
@@ -334,12 +348,17 @@ fn dialogue_trial(epochs:usize)->io::Result<String>{
     let train=include_str!("../../corpora/dialogue-ru/train.tsv");
     let validation=include_str!("../../corpora/dialogue-ru/validation.tsv");
     dialogue_corpus_check(train,validation,128)?;
-    let mut t=dialogue_trainer().map_err(err)?;
+    use jarvis_native_reference::tokenizer::{train_bpe,BpeTrainConfig,ByteBpe};
+    let docs=train.lines().flat_map(|line|{let (q,a)=line.split_once('\t').unwrap();[q,a]});
+    let learned=train_bpe(docs,BpeTrainConfig{target_vocab:512,min_frequency:2,max_corpus_bytes:1024*1024,max_work:10_000_000},&AtomicBool::new(false)).map_err(err)?;
+    let artifact=learned.tokenizer().map_err(err)?.to_artifact(B).map_err(err)?;
+    let tok=ByteBpe::from_artifact(&artifact).map_err(err)?;
+    let mut t=dialogue_trainer(tok.vocab_size()).map_err(err)?;
     let evaluate=|t:&jarvis_native_reference::training::FullModelTrainer,data:&str|->io::Result<f64>{
         let mut sum=0.;let mut count=0;
         for line in data.lines(){
             let (q,a)=line.split_once('\t').ok_or_else(||io::Error::other("TSV"))?;
-            let (ids,targets)=instruction_example(q,a,128).map_err(err)?;
+            let (ids,targets)=bpe_instruction(&tok,q,a,128).map_err(err)?;
             let n=targets.iter().flatten().count();
             sum+=t.evaluate(&ids,&targets,B).map_err(err)?.loss as f64*n as f64;count+=n;
         }
@@ -350,19 +369,19 @@ fn dialogue_trial(epochs:usize)->io::Result<String>{
         let rows=train.lines().collect::<Vec<_>>();
         for i in 0..rows.len(){let line=rows[(i+epoch)%rows.len()];
         let (q,a)=line.split_once('\t').unwrap();
-        let (ids,targets)=instruction_example(q,a,128).map_err(err)?;
+        let (ids,targets)=bpe_instruction(&tok,q,a,128).map_err(err)?;
         t.step(&ids,&targets,B).map_err(err)?;
     }}
     let after=evaluate(&t,train)?;let va=evaluate(&t,validation)?;
-    let mut report=format!("Training steps: {}\nTrain loss: {before:.6} -> {after:.6}\nValidation loss: {vb:.6} -> {va:.6}\n",t.steps());
+    let mut report=format!("BPE vocabulary: {}\nBPE corpus bytes: {} -> {} tokens\nTraining steps: {}\nTrain loss: {before:.6} -> {after:.6}\nValidation loss: {vb:.6} -> {va:.6}\n",tok.vocab_size(),learned.input_bytes,learned.final_tokens,t.steps());
     for (label,data) in [("training",train),("held-out",validation)]{
         let mut correct=0;let mut total=0;let mut valid=0;
         for line in data.lines(){
             let (q,a)=line.split_once('\t').unwrap();
-            let (ids,targets)=instruction_example(q,a,128).map_err(err)?;
+            let (ids,targets)=bpe_instruction(&tok,q,a,128).map_err(err)?;
             let prefix=targets.iter().position(Option::is_some).unwrap()+1;
             let g=t.with_model(|model|generate_incremental(model,&CpuReference,&ids[..prefix],GenerationConfig{sampling:Sampling{temperature:0.,top_k:0,top_p:1.,seed:42},max_new_tokens:48,eos:Some(257),forbidden:&[256,258,259,260,261,262],budget:B},&AtomicBool::new(false))).map_err(err)?;
-            let bytes=g.generated().iter().filter_map(|&id|u8::try_from(id).ok()).collect::<Vec<_>>();
+            let bytes=tok.decode_bytes(g.generated(),8192).map_err(err)?;
             let utf8=std::str::from_utf8(&bytes);
             valid+=usize::from(utf8.is_ok());
             let ok=bytes==a.as_bytes() && g.generated().last()==Some(&257);
