@@ -240,3 +240,76 @@ mod tests{
         assert_eq!(g.text().unwrap(),"A");
     }
 }
+
+/// Cached autoregressive decoding with the same sampling and stop contract.
+pub fn generate_incremental(
+    model:&LanguageModel<'_>,backend:&dyn Backend,prompt:&[usize],config:GenerationConfig<'_>,
+    cancelled:&AtomicBool,
+)->Result<Generation,Error>{
+    validate_sampling(config.sampling)?;
+    let vocab=model.vocab_size();
+    if prompt.is_empty() || prompt.len()>model.max_context() || prompt.iter().any(|&i|i>=vocab)
+        || config.forbidden.iter().any(|&i|i>=vocab)
+        || config.eos.is_some_and(|id|id>=vocab || config.forbidden.contains(&id))
+        || (0..vocab).all(|id|config.forbidden.contains(&id)){
+        return Err(Error::Shape);
+    }
+    let capacity=prompt.len()+config.max_new_tokens.min(model.max_context()-prompt.len());
+    let bytes=capacity.checked_mul(size_of::<usize>()).ok_or(Error::Budget)?;
+    if bytes>config.budget{return Err(Error::Budget);}
+    let mut tokens=Vec::new();
+    tokens.try_reserve_exact(capacity).map_err(|_|Error::Budget)?;
+    let work=config.budget.checked_sub(tokens.capacity().checked_mul(size_of::<usize>()).ok_or(Error::Budget)?).ok_or(Error::Budget)?;
+    tokens.extend_from_slice(prompt);
+    let mut rng=Rng(config.sampling.seed);
+    let mut session=None;
+    let stop=loop{
+        if cancelled.load(Ordering::Relaxed){break StopReason::Cancelled;}
+        if tokens.len()-prompt.len()>=config.max_new_tokens{break StopReason::TokenLimit;}
+        if tokens.len()>=model.max_context(){break StopReason::ContextLimit;}
+        if session.is_none(){session=Some(model.session(capacity,work)?);}
+        let s=session.as_mut().ok_or(Error::Shape)?;
+        let mut last=None;
+        while s.len()<tokens.len(){
+            if cancelled.load(Ordering::Relaxed){break;}
+            drop(last.take());
+            last=Some(s.step(backend,tokens[s.len()])?);
+        }
+        if cancelled.load(Ordering::Relaxed){break StopReason::Cancelled;}
+        let logits=last.ok_or(Error::Shape)?;
+        if cancelled.load(Ordering::Relaxed){break StopReason::Cancelled;}
+        let scores=match logits.storage(){Storage::F32(v)=>v,_=>return Err(Error::Shape)};
+        if scores.len()!=vocab || logits.shape().dims()!=[1,vocab]{return Err(Error::Shape);}
+        let left=session.as_ref().ok_or(Error::Shape)?.scratch_budget().checked_sub(logits.shape().bytes(4)?).ok_or(Error::Budget)?;
+        let id=choose(scores,config.sampling,config.forbidden,&mut rng,left)?;
+        tokens.push(id);
+        if config.eos==Some(id){break StopReason::Eos;}
+    };
+    Ok(Generation{tokens,prompt_len:prompt.len(),stop})
+}
+
+#[cfg(test)]
+mod incremental_tests{
+    use super::*;
+    use crate::{backend::CpuReference,language::ModelConfig,storage::Tensor,tensor::Shape,transformer::{BlockConfig,BlockWeights}};
+    #[test]fn cached_matches_reference(){
+        let t=|d:&[usize],v:Vec<f32>|Tensor::from_f32(Shape::new(d).unwrap(),v,4096).unwrap();
+        let e=t(&[3,2],vec![1.,0.,0.,1.,0.,0.]);let h=t(&[2,3],vec![0.,2.,0.,0.,0.,2.]);
+        let s=t(&[2],vec![1.,1.]);let z=t(&[2,2],vec![0.;4]);
+        let layers=[BlockWeights{attention_norm:&s,q:&z,k:&z,v:&z,o:&z,ffn_norm:&s,gate:&z,up:&z,down:&z}];
+        let m=LanguageModel::new(ModelConfig{block:BlockConfig{heads:1,epsilon:1e-5},max_context:8},&e,&layers,&s,&h).unwrap();
+        let c=AtomicBool::new(false);
+        for temperature in [0.,1.]{
+            let cfg=GenerationConfig{sampling:Sampling{temperature,top_k:1,top_p:1.,seed:42},max_new_tokens:5,eos:Some(2),forbidden:&[],budget:4096};
+            for prompt in [&[0][..],&[0,1][..]]{
+                let a=generate(&m,&CpuReference,prompt,cfg,&c).unwrap();
+                let b=generate_incremental(&m,&CpuReference,prompt,cfg,&c).unwrap();
+                assert_eq!(a.tokens,b.tokens);assert_eq!(a.stop,b.stop);
+            }
+            assert!(generate_incremental(&m,&CpuReference,&[0],GenerationConfig{budget:0,..cfg},&c).is_err());
+            c.store(true,Ordering::Relaxed);
+            assert_eq!(generate_incremental(&m,&CpuReference,&[0],cfg,&c).unwrap().stop,StopReason::Cancelled);
+            c.store(false,Ordering::Relaxed);
+        }
+    }
+}
