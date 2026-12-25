@@ -131,6 +131,63 @@ fn train_text(input:&std::path::Path,corpus:&std::path::Path,output:&std::path::
     if restored.steps()!=trainer.steps(){return Err(io::Error::other("Checkpoint step mismatch"));}
     Ok(format!("PASS: text training; bytes={}; steps {} -> {}; mean window loss={:.6}",bytes,start,restored.steps(),loss/count as f64))
 }
+// Explicit train/validation directories; deterministic order, no symlinks.
+fn dataset_files(root:&std::path::Path)->io::Result<Vec<std::path::PathBuf>>{
+    if !std::fs::symlink_metadata(root)?.file_type().is_dir(){return Err(io::Error::other("Expected directory"));}
+    let mut files=Vec::new();
+    for entry in std::fs::read_dir(root)?{
+        let entry=entry?;
+        if entry.file_type()?.is_file() && entry.path().extension().is_some_and(|x|x=="txt"){
+            if files.len()>=10000{return Err(io::Error::other("Too many files"));}
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    if files.is_empty(){return Err(io::Error::other("Empty dataset"));}
+    Ok(files)
+}
+#[derive(Default,Debug)]
+struct DatasetStats{files:u64,bytes:u64,windows:u64,targets:u64}
+fn scan_dataset(files:&[std::path::PathBuf],mut emit:impl FnMut(&[usize],&[Option<usize>])->io::Result<()>)->io::Result<DatasetStats>{
+    let mut s=DatasetStats::default();
+    for path in files{
+        let bytes=stream_corpus(std::fs::File::open(path)?,|ids,targets|{
+            emit(ids,targets)?;
+            s.windows=s.windows.checked_add(1).ok_or_else(||io::Error::other("Window overflow"))?;
+            s.targets=s.targets.checked_add(targets.len() as u64).ok_or_else(||io::Error::other("Target overflow"))?;
+            Ok(())
+        })?;
+        s.bytes=s.bytes.checked_add(bytes).ok_or_else(||io::Error::other("Byte overflow"))?;
+        s.files+=1;
+    }
+    Ok(s)
+}
+fn train_dataset(input:&std::path::Path,root:&std::path::Path,output:&std::path::Path)->io::Result<String>{
+    use jarvis_native_reference::training::FullModelTrainer;
+    const B:usize=8*1024*1024;
+    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    let train=dataset_files(&root.join("train"))?;
+    let validation=dataset_files(&root.join("validation"))?;
+    let ts=scan_dataset(&train,|_,_|Ok(()))?;
+    let vs=scan_dataset(&validation,|_,_|Ok(()))?;
+    let mut trainer=FullModelTrainer::load_checkpoint(input,B,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    let evaluate=|t:&FullModelTrainer|->io::Result<f64>{
+        let mut sum=0.;
+        let s=scan_dataset(&validation,|ids,targets|{
+            sum+=t.evaluate(ids,targets,B).map_err(err)?.loss as f64*targets.len() as f64;
+            Ok(())
+        })?;
+        Ok(sum/s.targets as f64)
+    };
+    let before=evaluate(&trainer)?;
+    let start=trainer.steps();
+    scan_dataset(&train,|ids,targets|{trainer.step(ids,targets,B).map_err(err)?;Ok(())})?;
+    let after=evaluate(&trainer)?;
+    trainer.save_checkpoint(output,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    let restored=FullModelTrainer::load_checkpoint(output,B,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    if restored.steps()!=trainer.steps(){return Err(io::Error::other("Checkpoint mismatch"));}
+    Ok(format!("PASS: dataset training; train={ts:?}; validation={vs:?}; steps {start} -> {}; validation loss {before:.6} -> {after:.6}",restored.steps()))
+}
 fn route(line:&str)->(&'static str,&'static str,String){
     if let Some(hex)=line.strip_prefix("GET /api/generate/").and_then(|s|s.strip_suffix(" HTTP/1.1")){return match experiment(hex){Ok(s)=>("200 OK","text/plain; charset=utf-8",s),Err(e)=>("400 Bad Request","text/plain; charset=utf-8",e)};}
     match line{
@@ -163,6 +220,16 @@ fn serve(mut s:TcpStream)->io::Result<()>{
 fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     if !args.is_empty(){
+        if args.len()==4 && args[0]=="train-dataset"{
+            println!("{}",train_dataset(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),std::path::Path::new(&args[3]))?);return Ok(());
+        }
+        if args.len()==2 && args[0]=="dataset-stats"{
+            let root=std::path::Path::new(&args[1]);
+            for split in ["train","validation"]{
+                println!("{split}: {:?}",scan_dataset(&dataset_files(&root.join(split))?,|_,_|Ok(()))?);
+            }
+            return Ok(());
+        }
         if args.len()==4 && args[0]=="train-text"{
             println!("{}",train_text(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),std::path::Path::new(&args[3]))?);return Ok(());
         }
@@ -171,7 +238,7 @@ fn main()->io::Result<()>{
             println!("{}",trained_generate(std::path::Path::new(&args[1]),prompt)?);return Ok(());
         }
         if args.len()==3 && args[0]=="train-resume"{println!("{}",resume_training(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?);return Ok(()); }
-        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT]"));}
+        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT]"));}
         let report=training_experiment(Some(std::path::Path::new(&args[1]))).map_err(|e|io::Error::other(format!("{e:?}")))?;
         println!("{report}");return Ok(());
     }
@@ -234,5 +301,24 @@ mod streaming_tests{
     }
     #[test]fn invalid_utf8(){
         for bytes in [&[][..],&[0xff][..],&[0xd0][..]]{assert!(stream_corpus(bytes,|_,_|Ok(())).is_err());}
+    }
+}
+
+#[cfg(test)]
+mod dataset_tests{
+    use super::*;
+    #[test]fn dataset_order_and_stats(){
+        let root=std::env::temp_dir().join(format!("jarvis-dataset-test-{}",std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("b.txt"),"я").unwrap();
+        std::fs::write(root.join("a.txt"),"A").unwrap();
+        std::fs::write(root.join("ignored.bin"),"X").unwrap();
+        let files=dataset_files(&root).unwrap();
+        assert_eq!(files.len(),2);
+        let mut actual=Vec::new();
+        let s=scan_dataset(&files,|_,targets|{actual.extend(targets.iter().map(|x|x.unwrap()));Ok(())}).unwrap();
+        assert_eq!(actual,vec![65,257,209,143,257]);
+        assert_eq!((s.files,s.bytes,s.windows,s.targets),(2,3,2,5));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
