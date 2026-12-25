@@ -395,3 +395,71 @@ mod split_tests{
         assert!((350..650).contains(&stats.test));
     }
 }
+
+const TOKEN_MAGIC:&[u8;8]=b"JRVTOK01";
+/// One bounded document per record; little-endian u32 IDs, SHA-256 per record.
+/// Header binds the stream to the exact tokenizer artifact.
+pub fn write_token_dataset(mut out:impl std::io::Write,corpus:&DiskCorpus,metadata_root:&std::path::Path,tok:&crate::tokenizer::ByteBpe,seed:u64,max_tokens:usize)->io::Result<SplitStats>{
+    if max_tokens<2 || max_tokens>u32::MAX as usize{return Err(io::Error::other("Invalid token limit"));}
+    let artifact=tok.to_artifact(64*1024*1024).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    out.write_all(TOKEN_MAGIC)?;
+    out.write_all(&crate::training::checkpoint::sha256(&artifact))?;
+    let stats=visit_dataset(corpus,metadata_root,seed,90,5,|split,text|{
+        let ids=tok.encode(text,max_tokens-2).map_err(|e|io::Error::other(format!("{e:?}")))?;
+        let count=ids.len().checked_add(2).ok_or_else(||io::Error::other("Token count overflow"))?;
+        if count>max_tokens{return Err(io::Error::other("Token budget exceeded"));}
+        let mut record=vec![match split{DatasetSplit::Train=>0,DatasetSplit::Validation=>1,DatasetSplit::Test=>2}];
+        record.extend_from_slice(&(count as u32).to_le_bytes());
+        for id in std::iter::once(crate::tokenizer::BOS).chain(ids).chain(std::iter::once(crate::tokenizer::EOS)){
+            record.extend_from_slice(&u32::try_from(id).map_err(io::Error::other)?.to_le_bytes());
+        }
+        out.write_all(&record)?;
+        out.write_all(&crate::training::checkpoint::sha256(&record))?;
+        Ok(())
+    })?;
+    out.write_all(&[255])?;
+    out.flush()?;
+    Ok(stats)
+}
+pub fn read_token_dataset(mut input:impl Read,tok:&crate::tokenizer::ByteBpe,max_tokens:usize,mut emit:impl FnMut(DatasetSplit,&[usize])->io::Result<()>)->io::Result<SplitStats>{
+    let mut magic=[0;8];input.read_exact(&mut magic)?;
+    if &magic!=TOKEN_MAGIC{return Err(io::Error::other("Invalid token dataset magic"));}
+    let artifact=tok.to_artifact(64*1024*1024).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    let mut digest=[0;32];input.read_exact(&mut digest)?;
+    if digest!=crate::training::checkpoint::sha256(&artifact){return Err(io::Error::other("Tokenizer mismatch"));}
+    let mut stats=SplitStats::default();
+    loop{
+        let mut tag=[0];input.read_exact(&mut tag)?;
+        if tag[0]==255{if input.read(&mut tag)?!=0{return Err(io::Error::other("Trailing dataset bytes"));}return Ok(stats);}
+        let split=match tag[0]{0=>DatasetSplit::Train,1=>DatasetSplit::Validation,2=>DatasetSplit::Test,_=>return Err(io::Error::other("Invalid split tag"))};
+        let mut size=[0;4];input.read_exact(&mut size)?;
+        let n=u32::from_le_bytes(size) as usize;
+        if n<2 || n>max_tokens{return Err(io::Error::other("Token budget exceeded"));}
+        let bytes=n.checked_mul(4).and_then(|x|x.checked_add(5)).ok_or_else(||io::Error::other("Record overflow"))?;
+        let mut record=Vec::new();record.try_reserve_exact(bytes).map_err(io::Error::other)?;
+        record.push(tag[0]);record.extend_from_slice(&size);record.resize(bytes,0);
+        input.read_exact(&mut record[5..])?;input.read_exact(&mut digest)?;
+        if digest!=crate::training::checkpoint::sha256(&record){return Err(io::Error::other("Token record integrity mismatch"));}
+        let mut ids=Vec::new();ids.try_reserve_exact(n).map_err(io::Error::other)?;
+        for chunk in record[5..].chunks_exact(4){let id=u32::from_le_bytes(chunk.try_into().unwrap()) as usize;if id>=tok.vocab_size(){return Err(io::Error::other("Invalid token ID"));}ids.push(id);}
+        if ids[0]!=crate::tokenizer::BOS || ids[n-1]!=crate::tokenizer::EOS || ids[1..n-1].iter().any(|&id|(256..263).contains(&id)){return Err(io::Error::other("Invalid document boundaries"));}
+        emit(split,&ids)?;
+        match split{DatasetSplit::Train=>stats.train+=1,DatasetSplit::Validation=>stats.validation+=1,DatasetSplit::Test=>stats.test+=1}
+    }
+}
+#[cfg(test)]
+mod token_dataset_tests{
+    use super::*;
+    #[test] fn roundtrip_and_truncation(){
+        let root=std::env::temp_dir().join(format!("jarvis-tokens-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut c=DiskCorpus::open(&root.join("docs"),1024,10).unwrap();
+        let meta=root.join("meta");
+        import_text(&mut c,&meta,"Наука".as_bytes(),Provenance{source:"local:test".into(),author:"Author".into(),license:"CC0-1.0".into(),language:"ru".into(),discipline:"science".into()}).unwrap();
+        let tok=crate::tokenizer::ByteBpe::new(&[]).unwrap();
+        let mut data=Vec::new();
+        let expected=write_token_dataset(&mut data,&c,&meta,&tok,42,128).unwrap();
+        assert_eq!(read_token_dataset(&data[..],&tok,128,|_,ids|{assert_eq!(tok.decode_bytes(&ids[1..ids.len()-1],128).unwrap(),"Наука".as_bytes());Ok(())}).unwrap(),expected);
+        data.pop();assert!(read_token_dataset(&data[..],&tok,128,|_,_|Ok(())).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
