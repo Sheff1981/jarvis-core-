@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 pub mod tensor;
+pub mod parameters;
 pub mod storage;
 pub mod backend;
 pub mod transformer;
