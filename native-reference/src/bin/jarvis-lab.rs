@@ -94,7 +94,7 @@ fn train_text(input:&std::path::Path,corpus:&std::path::Path,output:&std::path::
     for offset in (0..ids.len()-1).step_by(16){
         let end=(offset+16).min(ids.len()-1);
         let targets=ids[offset+1..=end].iter().copied().map(Some).collect::<Vec<_>>();
-        loss+=trainer.step(&ids[offset..end],&targets,B).map_err(err)?.loss as f64;
+        loss+=trainer.step(&ids[offset..end],&targets,B).map_err(err)?.metrics.loss as f64;
         count+=1;
     }
     trainer.save_checkpoint(output,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
