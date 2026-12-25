@@ -129,3 +129,13 @@ Tests: local 535/535 (Python 3.12); CI #1480 Ubuntu success, Windows failure —
 Blockers: N0 hardware acceptance, manual Memory Core restoration, inaccessible unpaid VPS; no native weights. `main`, laptop and server untouched; no spending.
 Stopping point: software fixes in the branch; hardware acceptance not claimed.
 Next action: prepare offline non-destructive N1 verification on fixtures without connecting to VPS or changing the formal stage.
+
+## N1 — offline preparation — 2026-12-25, 07:20 MSK
+
+- Reconciled all three PDFs dated 2026-10-16, HEAD becef57216acf54e1ca4ef330760518bf88af731, CI #1484 success (535 tests).
+- Formal N0 remains unaccepted. Owner-authorized offline N1 preparation completed without a VPS (Master 3 / Engineering 05).
+- Commit `96cb74e9181c64191174b7d53825bc6e7168f3cc`: `jarvis/infrastructure_audit.py`, change to `jarvis/system_metrics.py`, `tests/test_infrastructure_audit.py`, `.gitignore`, `docs/{ru,en}/N1_OFFLINE_AUDIT.md`. Local inventory config validation, CPU/RAM/disk without network, unit/requirements/artifact hashes, SQLite checks and queue/source aggregates, snapshot/restore with SHA-256 and no overwrite.
+- Local tests 555/555, 20 new tests; CI #1486 (run 51723427545): Windows and Ubuntu success, each job log shows 555 tests. No final regression failures.
+- N1 not accepted: actual services, configuration, paths, permissions, installed dependencies, live backups and synchronization unverified. No server connection. No native weight training. Laptop and main unchanged; no spending.
+- Single next action: prepare an offline rehearsal of targeted versioned-code delivery, healthcheck and rollback using a synthetic copy (Master 3), without switching live services or claiming acceptance.
+

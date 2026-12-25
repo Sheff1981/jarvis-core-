@@ -21,3 +21,6 @@ Do not build a JARVIS EXE installer. Install, update, run and diagnose JARVIS vi
 
 ## Full automated test coverage (2026-12-20)
 `python -m unittest discover -v` must include both root tests and the `tests/` package (including its `__init__.py`). Verify actual test counts in both job logs, not just the green status; current reference count is 535. Explain any decrease. CI uses UTF-8 for Russian-language output (PYTHONUTF8=1, PYTHONIOENCODING=utf-8). Never disable tests for a green badge. When the VPS is unpaid/unavailable, explicitly approved offline preparation using fixtures is allowed; do not treat it as a live audit/deployment or initiate spending.
+
+## N1 (2026-12-25)
+Regression reference: 555 tests. Audit and SQLite snapshots only on authorized local data; do not commit configs/secrets/snapshots. Live acceptance is separate.
