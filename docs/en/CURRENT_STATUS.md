@@ -1,3 +1,9 @@
+# 2026-12-25 — N3 v0.3.4: isolated science-v1 admission
+
+CI #1528 completed successfully. Owner approved the next step; scoped grant `owner-science-v1-train-2026-12-25` applied only to 320 original preview train records (SHA c8d05a4a3c22983679a23253db4bc2c6457e8803963d18145f570014b2dce1eb). Original 80 validation/test records remain ungranted. New isolated SQLite; Dataset Factory splits 240/40/40; BPE fit on train only, 799 tokens, max 8 tokens per train example (strong template effect, not production quality). Private data and weights are not published; main, laptop and VPS unchanged. Added 40 original bilingual conceptual seeds across 20 families, review-only. Six new local tests passed. Semantic independence unproven. Rollback: revert code commit; delete isolated dataset and copies if grant is revoked. Next action: independent review of 40 conceptual seeds and design more varied families for a unified corpus before training weights.
+
+---
+
 # 2026-12-25, 13:53 MSK — N3, dataset preparation v0.3.2
 
 Reconciled the three October 16 PDFs, v0.3.1 archive and branch at a698353289daf3cdac1138d5491710f7586641f8 (CI #1522, 601 tests per OS). Logs lagged math commits and separate experiments. The 1B source archive includes structural checks only. No 1B weights.
