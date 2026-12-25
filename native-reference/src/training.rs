@@ -897,6 +897,47 @@ mod tests{
         fs::remove_dir_all(dir).unwrap();
     }
 
+
+    #[test] fn batch_single_matches_step_and_rollback(){
+        use crate::corpus::TrainingWindow;
+        let mut a=FullModelTrainer::new(full_cfg(),parameters(),config(),FULL_BUDGET).unwrap();
+        let mut b=FullModelTrainer::new(full_cfg(),parameters(),config(),FULL_BUDGET).unwrap();
+        let w=TrainingWindow{inputs:vec![0,1,2],targets:vec![Some(1),Some(2),None]};
+        let r=a.step(&w.inputs,&w.targets,FULL_BUDGET).unwrap();
+        let s=b.step_batch(&[w],FULL_BUDGET).unwrap();
+        assert_eq!(r.metrics.loss,s.metrics.loss);
+        assert_eq!(full_snapshot(&a),full_snapshot(&b));
+        let before=b.checkpoint_bytes(FULL_BUDGET).unwrap();
+        let batch=[TrainingWindow{inputs:vec![0],targets:vec![Some(1)]},TrainingWindow{inputs:vec![0],targets:vec![None]}];
+        assert!(b.step_batch(&batch,FULL_BUDGET).is_err());
+        assert!(b.step_batch(&batch[..1],1).is_err());
+        assert!(b.step_batch(&[],FULL_BUDGET).is_err());
+        assert_eq!(b.checkpoint_bytes(FULL_BUDGET).unwrap(),before);
+    }
+    #[test] fn batch_token_weighted_gradient_oracle(){
+        use crate::corpus::TrainingWindow;
+        let mut a=FullModelTrainer::new(full_cfg(),parameters(),config(),FULL_BUDGET).unwrap();
+        let mut b=FullModelTrainer::new(full_cfg(),parameters(),config(),FULL_BUDGET).unwrap();
+        let batch=[TrainingWindow{inputs:vec![0],targets:vec![Some(1)]},TrainingWindow{inputs:vec![1,2],targets:vec![Some(2),Some(0)]}];
+        let g1=b.with_model(|m|m.loss_backward(&batch[0].inputs,&batch[0].targets,FULL_BUDGET)).unwrap();
+        let g2=b.with_model(|m|m.loss_backward(&batch[1].inputs,&batch[1].targets,FULL_BUDGET)).unwrap();
+        let mut x=vec![&g1.embedding];let mut y=vec![&g2.embedding];
+        for l in &g1.blocks{x.extend(l.tensors());}
+        for l in &g2.blocks{y.extend(l.tensors());}
+        x.extend([&g1.final_norm,&g1.head]);y.extend([&g2.final_norm,&g2.head]);
+        let expected:Vec<_>=x.iter().zip(y).map(|(p,q)|{
+            let v=f32_values(p).unwrap().iter().zip(f32_values(q).unwrap()).map(|(&u,&v)|((u as f64+2.0*v as f64)/3.0) as f32).collect();
+            Tensor::from_f32(p.shape().clone(),v,FULL_BUDGET).unwrap()
+        }).collect();
+        let refs=expected.iter().collect::<Vec<_>>();
+        let (norm,scale)=b.apply_gradients(&refs,FULL_BUDGET).unwrap();
+        let report=a.step_batch(&batch,FULL_BUDGET).unwrap();
+        assert_eq!(report.step,1);assert_eq!(report.metrics.supervised_tokens,3);
+        close(report.metrics.loss,(g1.metrics.loss+2.0*g2.metrics.loss)/3.0,1e-12);
+        close(report.gradient_norm,norm,1e-12);close(report.gradient_scale,scale,1e-12);
+        assert_eq!(full_snapshot(&a),full_snapshot(&b));
+    }
+
     #[test] fn full_adamw_multistep_training_and_determinism(){
         let c=AdamWConfig{learning_rate:0.025,clip_norm:Some(1.0),..config()};
         let mut a=FullModelTrainer::new(full_cfg(),parameters(),c,FULL_BUDGET).unwrap();
