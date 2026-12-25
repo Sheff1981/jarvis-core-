@@ -450,6 +450,7 @@ fn train_cognitive(epochs:usize,output:Option<&std::path::Path>,unified:bool)->i
         }
         completed=epoch+1;
         let loss=evaluate(&t,validation)?;
+        if unified {eprintln!("Epoch {completed}/{epochs}: steps={}, validation loss={loss:.6}",t.steps());}
         if loss<best_loss {
             best_loss=loss;
             best_epoch=completed;
@@ -501,7 +502,21 @@ fn save_dialogue_bundle(path:&std::path::Path,tokenizer:&[u8],weights:&[u8])->io
     let mut tmp=path.as_os_str().to_os_string();tmp.push(".tmp");
     let tmp=std::path::PathBuf::from(tmp);
     let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    let result=(||{file.write_all(&data)?;file.sync_all()?;drop(file);std::fs::hard_link(&tmp,path)})();
+    let result=(||{
+        file.write_all(&data)?;file.sync_all()?;drop(file);
+        match std::fs::hard_link(&tmp,path){
+            Ok(())=>Ok(()),
+            Err(e) if matches!(e.kind(),io::ErrorKind::PermissionDenied|io::ErrorKind::Unsupported)=>{
+                // Android may forbid hard links. Exclusive creation preserves existing bundles.
+                let mut dest=std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+                let written=dest.write_all(&data).and_then(|_|dest.sync_all());
+                drop(dest);
+                if written.is_err(){let _=std::fs::remove_file(path);}
+                written
+            }
+            Err(e)=>Err(e)
+        }
+    })();
     let cleanup=std::fs::remove_file(&tmp);
     result?;
     cleanup
