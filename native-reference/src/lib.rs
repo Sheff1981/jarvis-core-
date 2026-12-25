@@ -12,6 +12,7 @@ pub mod transformer;
 pub mod language;
 pub mod tokenizer;
 pub mod generation;
+pub mod memory;
 pub mod training;
 pub mod backward;
 const LIMIT: usize = 1 << 20;
