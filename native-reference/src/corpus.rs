@@ -463,3 +463,59 @@ mod token_dataset_tests{
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[derive(Debug,PartialEq,Eq)]
+pub struct TrainingWindow {pub inputs:Vec<usize>,pub targets:Vec<Option<usize>>}
+#[derive(Debug,Default,PartialEq,Eq)]
+pub struct LoaderStats {pub documents:u64,pub windows:u64,pub targets:u64,pub batches:u64}
+/// Sequential, split-filtered causal batches. No padding or cross-document targets.
+/// Callbacks may run before the final stream marker is verified; callers must
+/// discard any derived checkpoint if the loader returns an error.
+pub fn load_training_batches(
+    input:impl Read,tok:&crate::tokenizer::ByteBpe,split:DatasetSplit,
+    max_document_tokens:usize,context:usize,batch_size:usize,max_batch_tokens:usize,
+    mut emit:impl FnMut(&[TrainingWindow])->io::Result<()>
+)->io::Result<LoaderStats>{
+    if context==0 || batch_size==0 || context.checked_mul(batch_size).ok_or_else(||io::Error::other("Batch overflow"))?>max_batch_tokens{
+        return Err(io::Error::other("Invalid batch limits"));
+    }
+    let mut batch=Vec::new();
+    let mut stats=LoaderStats::default();
+    read_token_dataset(input,tok,max_document_tokens,|kind,ids|{
+        if kind!=split{return Ok(());}
+        stats.documents+=1;
+        for start in (0..ids.len()-1).step_by(context){
+            let end=start.saturating_add(context).min(ids.len()-1);
+            batch.push(TrainingWindow{inputs:ids[start..end].to_vec(),targets:ids[start+1..=end].iter().copied().map(Some).collect()});
+            stats.windows+=1;stats.targets+=(end-start) as u64;
+            if batch.len()==batch_size{emit(&batch)?;stats.batches+=1;batch.clear();}
+        }
+        Ok(())
+    })?;
+    if !batch.is_empty(){emit(&batch)?;stats.batches+=1;}
+    if stats.targets==0{return Err(io::Error::other("Selected split is empty"));}
+    Ok(stats)
+}
+#[cfg(test)]
+mod loader_tests{
+    use super::*;
+    #[test] fn causal_windows_and_split_filter(){
+        let tok=crate::tokenizer::ByteBpe::new(&[]).unwrap();
+        let mut data=TOKEN_MAGIC.to_vec();
+        data.extend_from_slice(&crate::training::checkpoint::sha256(&tok.to_artifact(64*1024*1024).unwrap()));
+        for (tag,ids) in [(0u8,vec![256u32,1,2,3,257]),(1,vec![256,9,257]),(0,vec![256,4,257]) ]{
+            let mut r=vec![tag];r.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+            for id in ids{r.extend_from_slice(&id.to_le_bytes());}
+            data.extend_from_slice(&r);data.extend_from_slice(&crate::training::checkpoint::sha256(&r));
+        }
+        data.push(255);
+        let mut windows=Vec::new();
+        let stats=load_training_batches(&data[..],&tok,DatasetSplit::Train,128,2,2,4,|b|{
+            windows.extend(b.iter().map(|w|(w.inputs.clone(),w.targets.clone())));Ok(())
+        }).unwrap();
+        assert_eq!(stats,LoaderStats{documents:2,windows:3,targets:6,batches:2});
+        assert_eq!(windows,vec![(vec![256,1],vec![Some(1),Some(2)]),(vec![2,3],vec![Some(3),Some(257)]),(vec![256,4],vec![Some(4),Some(257)])]);
+        assert!(load_training_batches(&data[..],&tok,DatasetSplit::Test,128,2,2,4,|_|Ok(())).is_err());
+        assert!(load_training_batches(&data[..],&tok,DatasetSplit::Train,128,2,2,3,|_|Ok(())).is_err());
+    }
+}
