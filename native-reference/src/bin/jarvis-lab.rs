@@ -652,9 +652,9 @@ fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     let bundle=if args.len()==2 && args[0]=="dialogue-serve"{Some(load_dialogue_bundle(std::path::Path::new(&args[1]))?)}else{None};
     if !args.is_empty() && bundle.is_none(){
-        if args.len()==2 && (args[0]=="knowledge-validate" || args[0]=="reasoning-validate" || args[0]=="math-validate" || args[0]=="logic-validate"){
+        if args.len()==2 && (args[0]=="knowledge-validate" || args[0]=="reasoning-validate" || args[0]=="math-validate" || args[0]=="logic-validate" || args[0]=="causal-validate"){
             let path=std::path::Path::new(&args[1]);
-            let (report,passed)=if args[0]=="knowledge-validate"{knowledge_validate(path)?}else if args[0]=="logic-validate"{benchmark_validate(path,"Logic",include_str!("../../corpora/logic-ru-v1/train.tsv"),include_str!("../../corpora/logic-ru-v1/test.tsv"))?}else if args[0]=="math-validate"{benchmark_validate(path,"Math",include_str!("../../corpora/math-ru-v1/train.tsv"),include_str!("../../corpora/math-ru-v1/test.tsv"))?}else{benchmark_validate(path,"Reasoning",include_str!("../../corpora/reasoning-ru-v1/train.tsv"),include_str!("../../corpora/reasoning-ru-v1/test.tsv"))?};
+            let (report,passed)=if args[0]=="knowledge-validate"{knowledge_validate(path)?}else if args[0]=="causal-validate"{benchmark_validate(path,"Causal",include_str!("../../corpora/causal-ru-v1/train.tsv"),include_str!("../../corpora/causal-ru-v1/test.tsv"))?}else if args[0]=="logic-validate"{benchmark_validate(path,"Logic",include_str!("../../corpora/logic-ru-v1/train.tsv"),include_str!("../../corpora/logic-ru-v1/test.tsv"))?}else if args[0]=="math-validate"{benchmark_validate(path,"Math",include_str!("../../corpora/math-ru-v1/train.tsv"),include_str!("../../corpora/math-ru-v1/test.tsv"))?}else{benchmark_validate(path,"Reasoning",include_str!("../../corpora/reasoning-ru-v1/train.tsv"),include_str!("../../corpora/reasoning-ru-v1/test.tsv"))?};
             println!("{report}");
             if !passed{return Err(io::Error::other("Benchmark exact-match gate failed"));}
             return Ok(());
@@ -900,4 +900,11 @@ fn logic_benchmark_split(){
         }
         assert_eq!(counts[0],counts[1]);assert_eq!(counts[1],counts[2]);
     }
+}
+
+#[test]
+fn causal_benchmark_split(){
+    let train=include_str!("../../corpora/causal-ru-v1/train.tsv");
+    let test=include_str!("../../corpora/causal-ru-v1/test.tsv");
+    assert_eq!(dialogue_corpus_check(train,test,4096).unwrap(),(48,12));
 }
