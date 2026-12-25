@@ -439,3 +439,78 @@ mod dialogue_tests{
         assert!(dialogue_prompt(&t,"system",&[],"user",7).is_err());
     }
 }
+
+
+ /// Owned, bounded dialogue history. Disk persistence is a separate layer.
+pub struct DialogueSession {
+    system:String,
+    history:std::collections::VecDeque<(String,String)>,
+    max_turns:usize,
+    max_bytes:usize,
+    used:usize,
+}
+impl DialogueSession {
+    pub fn new(system:&str,max_turns:usize,max_bytes:usize)->Result<Self,Error>{
+        if max_turns==0 || max_turns>4096 || system.len()>max_bytes{return Err(Error::Budget);}
+        Ok(Self{system:system.to_owned(),history:Default::default(),max_turns,max_bytes,used:system.len()})
+    }
+    pub fn len(&self)->usize{self.history.len()}
+    pub fn is_empty(&self)->bool{self.history.is_empty()}
+    pub fn clear(&mut self){self.history.clear();self.used=self.system.len();}
+    pub fn history(&self)->impl Iterator<Item=Turn<'_>>{
+        self.history.iter().map(|(u,a)|Turn{user:u,assistant:a})
+    }
+    pub fn record(&mut self,user:&str,assistant:&str)->Result<(),Error>{
+        if user.is_empty(){return Err(Error::Shape);}
+        let n=user.len().checked_add(assistant.len()).ok_or(Error::Budget)?;
+        if n>self.max_bytes-self.system.len(){return Err(Error::Budget);}
+        self.history.try_reserve(1).map_err(|_|Error::Budget)?;
+        let mut u=String::new();u.try_reserve_exact(user.len()).map_err(|_|Error::Budget)?;u.push_str(user);
+        let mut a=String::new();a.try_reserve_exact(assistant.len()).map_err(|_|Error::Budget)?;a.push_str(assistant);
+        while self.history.len()>=self.max_turns || n>self.max_bytes-self.used{
+            let (u,a)=self.history.pop_front().ok_or(Error::Budget)?;
+            self.used-=u.len()+a.len();
+        }
+        self.history.push_back((u,a));self.used+=n;Ok(())
+    }
+    /// Commit only complete, non-cancelled generation. Emitted text is provisional.
+    pub fn respond(&mut self,model:&LanguageModel<'_>,backend:&dyn Backend,tokenizer:&ByteBpe,
+        user:&str,config:TextConfig,cancelled:&AtomicBool,mut emit:impl FnMut(&str)->Result<(),Error>
+    )->Result<(Generation,usize),Error>{
+        let available=self.max_bytes-self.system.len();
+        if user.is_empty(){return Err(Error::Shape);}
+        if user.len()>available || config.max_output_bytes>available-user.len(){return Err(Error::Budget);}
+        let mut answer=String::new();
+        answer.try_reserve_exact(config.max_output_bytes).map_err(|_|Error::Budget)?;
+        let mut turns=Vec::new();
+        turns.try_reserve_exact(self.len()).map_err(|_|Error::Budget)?;
+        turns.extend(self.history());
+        let overhead=answer.capacity().checked_add(turns.capacity().checked_mul(size_of::<Turn<'_>>()).ok_or(Error::Budget)?).ok_or(Error::Budget)?;
+        let config=TextConfig{budget:config.budget.checked_sub(overhead).ok_or(Error::Budget)?,..config};
+        let result=stream_dialogue(model,backend,tokenizer,&self.system,&turns,user,config,cancelled,|s|{
+            emit(s)?;answer.push_str(s);Ok(())
+        })?;
+        drop(turns);
+        if result.1==0 && result.0.stop!=StopReason::Cancelled && !cancelled.load(Ordering::Relaxed){
+            self.record(user,&answer)?;
+        }
+        Ok(result)
+    }
+}
+#[cfg(test)]
+mod session_history_tests{
+    use super::*;
+    #[test]fn bounded_unicode_history(){
+        let mut s=DialogueSession::new("S",2,12).unwrap();
+        s.record("a","b").unwrap();s.record("c","d").unwrap();s.record("Я","да").unwrap();
+        assert_eq!(s.len(),2);assert_eq!(s.history().next().unwrap().user,"c");
+        s.record("1234567890","x").unwrap();assert_eq!(s.len(),1);
+        s.clear();assert!(s.is_empty());assert_eq!(s.used,1);
+    }
+    #[test]fn rejected_turn_preserves_history(){
+        let mut s=DialogueSession::new("S",2,8).unwrap();
+        s.record("a","b").unwrap();
+        assert!(s.record("","x").is_err());assert!(s.record("12345678","").is_err());
+        assert_eq!(s.history().next().unwrap().assistant,"b");assert_eq!(s.used,3);
+    }
+}
