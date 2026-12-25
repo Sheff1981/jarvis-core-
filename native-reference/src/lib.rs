@@ -2,6 +2,7 @@
 pub mod tensor;
 pub mod parameters;
 pub mod initializer;
+pub mod memory_planner;
 pub mod storage;
 pub mod backend;
 pub mod transformer;
