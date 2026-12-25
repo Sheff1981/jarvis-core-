@@ -1,0 +1,20 @@
+name: Neural reference validation
+on:
+  push:
+    branches: [feature/science-unified-n3]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reference:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest -v jarvis.training_optimizer jarvis.training_autograd jarvis.training_tensor jarvis.training_layers
+      - run: python -c "from jarvis.training_layers import Network, Tensor, mse; n=Network(); x=Tensor([[0,0],[0,1],[1,0],[1,1]]); y=Tensor([[0],[1],[1],[0]]); print('initial',mse(n.predict(x),y).data); [n.train_step(x,y) for _ in range(500)]; print('final',mse(n.predict(x),y).data); print('predictions',n.predict(x).values())"
