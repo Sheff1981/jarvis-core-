@@ -31,6 +31,7 @@ SERVER_MODULES = frozenset("jarvis/" + name + ".py" for name in (
     "learning_docs", "learning_evidence", "learning_extractor", "learning_filter",
     "learning_tags", "learning_verifier", "learning_worker", "practice_verifier",
     "research_agent", "security_lab", "system_metrics",
+    "programming_curriculum", "python_practice_runner",
 ))
 
 
