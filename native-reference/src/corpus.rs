@@ -191,3 +191,43 @@ mod provenance_tests{
         assert!(DocumentManifest::new("abc",p).is_err());
     }
 }
+
+ /// Import one local text with declared provenance. Metadata is written before
+ /// document publication; a failed import removes its newly created sidecar.
+ /// Single writer only; interrupted imports require reconciliation.
+pub fn import_text(corpus:&mut DiskCorpus,metadata_root:&std::path::Path,reader:impl Read,provenance:Provenance)->io::Result<Admission>{
+    use std::io::Write;
+    let mut normalizer=CorpusIndex::new(usize::MAX,1);
+    let text=match normalizer.ingest(reader,corpus.max_document_bytes)?{
+        Admission::Accepted(s)=>s,other=>return Ok(other)
+    };
+    let manifest=DocumentManifest::new(&text,provenance)?;
+    std::fs::create_dir_all(metadata_root)?;
+    if !std::fs::symlink_metadata(metadata_root)?.is_dir() || std::fs::canonicalize(metadata_root)?==std::fs::canonicalize(&corpus.root)?{
+        return Err(io::Error::other("Metadata must use a separate directory"));
+    }
+    let path=metadata_root.join(format!("{:020}.tsv",corpus.count));
+    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    let result=file.write_all(manifest.to_tsv().as_bytes()).and_then(|_|file.sync_all());
+    drop(file);
+    if let Err(e)=result{let _=std::fs::remove_file(&path);return Err(e);}
+    match corpus.ingest(text.as_bytes()){
+        Ok(Admission::Accepted(s))=>Ok(Admission::Accepted(s)),
+        other=>{std::fs::remove_file(&path)?;other}
+    }
+}
+#[cfg(test)]
+mod import_tests{
+    use super::*;
+    #[test] fn import_and_duplicate(){
+        let root=std::env::temp_dir().join(format!("jarvis-import-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut corpus=DiskCorpus::open(&root.join("docs"),1024,10).unwrap();
+        let meta=root.join("meta");
+        let p=Provenance{source:"local:science".into(),author:"Author".into(),license:"CC0-1.0".into(),language:"ru".into(),discipline:"science".into()};
+        assert_eq!(import_text(&mut corpus,&meta,"Наука".as_bytes(),p.clone()).unwrap(),Admission::Accepted("Наука".into()));
+        assert_eq!(import_text(&mut corpus,&meta," НАУКА ".as_bytes(),p).unwrap(),Admission::Duplicate);
+        assert_eq!(std::fs::read_dir(&meta).unwrap().count(),1);
+        assert!(std::fs::read_to_string(meta.join("00000000000000000000.tsv")).unwrap().starts_with("JRVPROV1\t"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
