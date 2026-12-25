@@ -1,5 +1,6 @@
 """Route local project commands, explicit facts and archive searches before LLM."""
 import re
+import sqlite3
 
 from jarvis.action_audit import ActionAudit
 from jarvis.action_dialogue import ActionDialogue
@@ -9,6 +10,7 @@ from jarvis.conversation_core import JarvisConversation
 from jarvis.code_scaffold import CodeDraftDialogue
 from jarvis.dialogue import Dialogue
 from jarvis.facts import FactStore
+from jarvis.knowledge_search import KnowledgeAccess
 from jarvis.local_llm import LocalLLM
 from jarvis.modes import ModeController
 
@@ -55,7 +57,7 @@ MODEL_QUESTION = re.compile(
 
 
 class Assistant:
-    def __init__(self, db_path="jarvis.db", model="qwen2.5:3b", llm=None, use_conversation_core=False):
+    def __init__(self, db_path="jarvis.db", model="qwen2.5:3b", llm=None, use_conversation_core=False, *, learning_db=None):
         self.modes = ModeController()
         self.dialogue = Dialogue(db_path)
         self.action_audit = ActionAudit(db_path)
@@ -65,6 +67,7 @@ class Assistant:
         self.conversation_core = (JarvisConversation(backend=self.llm, model=model)
                                   if use_conversation_core else None)
         self.facts = FactStore(db_path)
+        self.knowledge = KnowledgeAccess(db_path, learning_db=learning_db)
         self.code_dialogue = CodeDraftDialogue(db_path)
         turns = getattr(self.llm, "max_turns", None)
         if type(turns) is int and turns > 0 and hasattr(self.llm, "history"):
@@ -127,7 +130,7 @@ class Assistant:
         match = FACT_SAVE.fullmatch(phrase)
         if match:
             project, fact = match.groups()
-            fact_id = self.facts.remember(project, fact)
+            fact_id = self.facts.remember(project, fact, origin="explicit_user_command")
             return f"Запомнил для проекта {project}: {fact} (факт {fact_id})."
         match = FACT_LIST.fullmatch(phrase)
         if match:
@@ -142,6 +145,29 @@ class Assistant:
         if match:
             return ("Факт удалён." if self.facts.forget(int(match.group(1)))
                     else "Факт с таким номером не найден.")
+        match = re.fullmatch(r"найди знания проекта (.+?) по запросу (.+)", phrase, re.I)
+        if match:
+            try:
+                results = self.knowledge.search_project(*match.groups())
+            except (ValueError, sqlite3.Error):
+                return "Не удалось прочитать знания проекта."
+            if not results:
+                return "В знаниях указанного проекта ничего не найдено."
+            return "Локальные записи (не независимая проверка):\n" + "\n".join(
+                f"{item['store']} #{item['id']}: {item['label']} {item['text'][:350]} "
+                f"[{item['origin']}]" for item in results)
+        match = re.fullmatch(r"найди в базе знаний (.+)", phrase, re.I)
+        if match:
+            if self.knowledge.learning_db is None:
+                return "Локальная учебная база не подключена."
+            try:
+                results = self.knowledge.search_documents(match.group(1))
+            except (ValueError, sqlite3.Error):
+                return "Не удалось прочитать учебную базу."
+            if not results:
+                return "В учебной базе ничего не найдено."
+            return "Непроверенные выдержки из документации:\n" + "\n".join(
+                item["excerpt"][:350] + " — " + item["source_url"] for item in results)
         match = MEMORY_SEARCH.fullmatch(phrase)
         if match:
             term = match.group(1).strip().rstrip("?.! ")

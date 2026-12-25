@@ -38,6 +38,7 @@ def main():
     parser.add_argument("--jarvis-conversation-core", action="store_true",
                         help="Opt in to the new private conversation routing")
     parser.add_argument("--db", default="jarvis.db")
+    parser.add_argument("--learning-db", default=None, help="Optional existing local learning database (read-only lookup)")
     parser.add_argument("--always-listen", action="store_true",
                         help="Opt in to processing speech without wake-word activation")
     parser.add_argument("--speak", action="store_true")
@@ -125,6 +126,7 @@ def main():
         assistant = None
         speaker = None
         try:
+            knowledge_options = {"learning_db": args.learning_db} if args.learning_db else {}
             if args.cpu_only:
                 assistant = Assistant(
                     db_path=args.db, model=args.llm_model,
@@ -133,10 +135,11 @@ def main():
                                  keep_alive_seconds=args.ollama_keep_alive,
                                  max_turns=args.llm_history_turns,
                                  think=False if args.llm_no_think else None),
+                    **knowledge_options,
                 )
             else:
                 assistant = Assistant(db_path=args.db, model=args.llm_model,
-                                      use_conversation_core=args.jarvis_conversation_core)
+                                      use_conversation_core=args.jarvis_conversation_core, **knowledge_options)
             speaker = Speaker(enabled=args.speak, backend=args.tts,
                               piper_exe=args.piper_bin, voice_model=args.piper_voice,
                               **piper_pacing)

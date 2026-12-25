@@ -1,5 +1,6 @@
 """Explicit project facts stored locally in SQLite."""
 import sqlite3
+from datetime import datetime, timezone
 
 
 class FactStore:
@@ -10,12 +11,22 @@ class FactStore:
             "(id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, fact TEXT NOT NULL)"
         )
         self.db.commit()
+        # Additive migration: pre-existing facts remain explicitly unattributed.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in self.db.execute("PRAGMA table_info(remembered_facts)")}
+            if "origin" not in columns:
+                self.db.execute("ALTER TABLE remembered_facts ADD COLUMN origin TEXT NOT NULL DEFAULT 'legacy_unknown'")
+            if "recorded_at" not in columns:
+                self.db.execute("ALTER TABLE remembered_facts ADD COLUMN recorded_at TEXT")
 
-    def remember(self, project, fact):
+    def remember(self, project, fact, *, origin="local_record"):
+        if origin not in ("local_record", "explicit_user_command"):
+            raise ValueError("Invalid fact origin")
         project, fact = project.strip(), fact.strip()
         if not project or not fact:
             raise ValueError("Project and fact are required")
-        # Existing databases are supported without schema migration.
+        # Preserve the original provenance of duplicate records.
         rows = self.db.execute(
             "SELECT id, project, fact FROM remembered_facts ORDER BY id"
         ).fetchall()
@@ -24,8 +35,8 @@ class FactStore:
                 return fact_id
         with self.db:
             cursor = self.db.execute(
-                "INSERT INTO remembered_facts(project, fact) VALUES (?, ?)",
-                (project, fact),
+                "INSERT INTO remembered_facts(project, fact, origin, recorded_at) VALUES (?, ?, ?, ?)",
+                (project, fact, origin, datetime.now(timezone.utc).isoformat()),
             )
         return cursor.lastrowid
 

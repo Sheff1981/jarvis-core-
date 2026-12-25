@@ -25,16 +25,21 @@ class Brain:
             correction TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL)""")
         self.db.commit()
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in self.db.execute("PRAGMA table_info(brain_facts)")}
+            if "origin" not in columns:
+                self.db.execute("ALTER TABLE brain_facts ADD COLUMN origin TEXT NOT NULL DEFAULT 'legacy_unknown'")
 
     def remember(self, scope, key, value):
         if not all(isinstance(x, str) and x.strip() for x in (scope, key, value)):
             raise ValueError("Memory fields must be nonempty strings")
         if max(map(len, (scope, key, value))) > 4096:
             raise ValueError("Memory entry too long")
-        self.db.execute("""INSERT INTO brain_facts(scope,fact_key,fact_value,updated_at)
-            VALUES(?,?,?,?) ON CONFLICT(scope,fact_key) DO UPDATE SET
-            fact_value=excluded.fact_value,updated_at=excluded.updated_at""",
-            (scope.strip(), key.strip(), value.strip(), datetime.now(timezone.utc).isoformat()))
+        self.db.execute("""INSERT INTO brain_facts(scope,fact_key,fact_value,updated_at,origin)
+            VALUES(?,?,?,?,?) ON CONFLICT(scope,fact_key) DO UPDATE SET
+            fact_value=excluded.fact_value,updated_at=excluded.updated_at,origin=excluded.origin""",
+            (scope.strip(), key.strip(), value.strip(), datetime.now(timezone.utc).isoformat(), "local_record"))
         self.db.commit()
 
     def recall(self, scope, limit=20):
@@ -43,6 +48,16 @@ class Brain:
         rows = self.db.execute("""SELECT fact_key,fact_value FROM brain_facts
             WHERE scope=? ORDER BY updated_at DESC LIMIT ?""", (scope, limit))
         return dict(rows)
+
+    def forget_fact(self, scope, key, *, confirm=False):
+        if confirm is not True:
+            raise PermissionError("Explicit confirmation required")
+        if not all(isinstance(x, str) and x.strip() for x in (scope, key)):
+            raise ValueError("Scope and key required")
+        with self.db:
+            result = self.db.execute("DELETE FROM brain_facts WHERE scope=? AND fact_key=?",
+                                     (scope.strip(), key.strip()))
+        return result.rowcount == 1
 
     def propose(self, scope, title):
         if not isinstance(scope, str) or not scope.strip() or not isinstance(title, str) or not title.strip():

@@ -16,3 +16,8 @@ jarvis.db
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
+
+# Private training exports: keep datasets outside the checkout
+*.jsonl
+.jarvis-data/
+datasets/

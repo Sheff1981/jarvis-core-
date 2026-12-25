@@ -26,6 +26,7 @@ LAPTOP_ROOT = frozenset({
 })
 SERVER_MODULES = frozenset("jarvis/" + name + ".py" for name in (
     "__init__", "academy", "autonomous_learning", "infrastructure_audit",
+    "dataset_factory", "dialogue_benchmark", "dialogue_corpus", "dialogue_export", "knowledge_search",
     "learning", "learning_audit", "learning_collector", "learning_director",
     "learning_docs", "learning_evidence", "learning_extractor", "learning_filter",
     "learning_tags", "learning_verifier", "learning_worker", "practice_verifier",
