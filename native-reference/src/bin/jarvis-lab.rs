@@ -286,6 +286,29 @@ fn train_instructions(input:&std::path::Path,corpus:&std::path::Path,output:&std
     let bytes=generated.generated().iter().filter_map(|&id|u8::try_from(id).ok()).collect::<Vec<_>>();
     Ok(format!("PASS: instruction checkpoint; examples={} steps={} training loss {:.6} -> {:.6}; probe {:?}: {:?}",examples.len(),restored.steps(),before,after,question,String::from_utf8_lossy(&bytes)))
 }
+fn dialogue_corpus_check(train:&str,validation:&str,limit:usize)->io::Result<(usize,usize)>{
+    let mut seen=std::collections::BTreeSet::new();
+    let mut counts=[0usize;2];
+    for (i,data) in [train,validation].into_iter().enumerate(){
+        if data.len()>1024*1024{return Err(io::Error::other("Corpus exceeds 1 MiB"));}
+        for line in data.lines(){
+            let (q,a)=line.split_once('\t').ok_or_else(||io::Error::other("Expected TSV"))?;
+            if q.chars().chain(a.chars()).any(char::is_control){return Err(io::Error::other("Invalid control character"));}
+            let key=q.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+            if !seen.insert(key){return Err(io::Error::other("Duplicate question or split leakage"));}
+            instruction_example(q,a,limit).map_err(|e|io::Error::other(format!("{e:?}")))?;
+            counts[i]+=1;
+        }
+        if counts[i]==0{return Err(io::Error::other("Empty split"));}
+    }
+    Ok((counts[0],counts[1]))
+}
+fn read_dialogue_corpus(path:&std::path::Path)->io::Result<String>{
+    let mut s=String::new();
+    std::fs::File::open(path)?.take(1024*1024+1).read_to_string(&mut s)?;
+    if s.len()>1024*1024{return Err(io::Error::other("Corpus exceeds 1 MiB"));}
+    Ok(s)
+}
 fn route(line:&str)->(&'static str,&'static str,String){
     if let Some(hex)=line.strip_prefix("GET /api/generate/").and_then(|s|s.strip_suffix(" HTTP/1.1")){return match experiment(hex){Ok(s)=>("200 OK","text/plain; charset=utf-8",s),Err(e)=>("400 Bad Request","text/plain; charset=utf-8",e)};}
     match line{
@@ -318,6 +341,11 @@ fn serve(mut s:TcpStream)->io::Result<()>{
 fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     if !args.is_empty(){
+        if args.len()==4 && args[0]=="dialogue-check"{
+            let limit=args[3].to_str().and_then(|s|s.parse::<usize>().ok()).ok_or_else(||io::Error::other("Invalid context"))?;
+            let (a,b)=dialogue_corpus_check(&read_dialogue_corpus(std::path::Path::new(&args[1]))?,&read_dialogue_corpus(std::path::Path::new(&args[2]))?,limit)?;
+            println!("PASS: dialogue corpus; train={a}; validation={b}");return Ok(());
+        }
         if args.len()==5 && args[0]=="train-instructions"{
             let epochs=args[4].to_str().and_then(|s|s.parse::<usize>().ok()).ok_or_else(||io::Error::other("Invalid epochs"))?;
             println!("{}",train_instructions(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),std::path::Path::new(&args[3]),epochs)?);return Ok(());
@@ -344,7 +372,7 @@ fn main()->io::Result<()>{
             println!("{}",trained_generate(std::path::Path::new(&args[1]),prompt)?);return Ok(());
         }
         if args.len()==3 && args[0]=="train-resume"{println!("{}",resume_training(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?);return Ok(()); }
-        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS]"));}
+        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
         let report=training_experiment(Some(std::path::Path::new(&args[1]))).map_err(|e|io::Error::other(format!("{e:?}")))?;
         println!("{report}");return Ok(());
     }
@@ -469,5 +497,19 @@ mod instruction_tests{
         assert_eq!(answer,expected);
         assert!(instruction_example("Да?","Да",4).is_err());
         assert!(instruction_example("","Да",32).is_err());
+    }
+}
+
+#[cfg(test)]
+mod dialogue_corpus_tests{
+    use super::*;
+    #[test]fn splits(){
+        let a=include_str!("../../corpora/dialogue-ru/train.tsv");
+        let b=include_str!("../../corpora/dialogue-ru/validation.tsv");
+        assert_eq!(dialogue_corpus_check(a,b,128).unwrap(),(12,5));
+        assert!(dialogue_corpus_check(a,a,128).is_err());
+        assert!(dialogue_corpus_check("Привет\tДа"," привет \tНет",128).is_err());
+        assert!(dialogue_corpus_check(a,b,8).is_err());
+        assert!(dialogue_corpus_check(a,"",128).is_err());
     }
 }
