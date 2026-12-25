@@ -76,6 +76,7 @@ impl<'a> LanguageModel<'a> {
         Ok(Self { config, embedding, blocks, final_norm, head, vocab, hidden })
     }
 
+    pub fn output_head(&self) -> &Tensor { self.head }
     pub fn vocab_size(&self) -> usize { self.vocab }
     pub fn hidden_size(&self) -> usize { self.hidden }
     pub fn layer_count(&self) -> usize { self.blocks.len() }
@@ -105,10 +106,20 @@ impl<'a> LanguageModel<'a> {
         Ok(state)
     }
 
+    fn normalized(&self, backend: &dyn Backend, state: Tensor, budget: usize) -> Result<Tensor, Error> {
+        backend.normalize_last(&state,self.final_norm,None,false,
+            self.config.block.epsilon,remaining(budget,&state)?)
+    }
+
+    /// Final normalized hidden features, before the output projection.
+    /// Enables supervised training of a separate head with the body frozen.
+    pub fn features(&self, backend: &dyn Backend, ids: &[usize], budget: usize) -> Result<Tensor,Error> {
+        let state=self.encode(backend,ids,budget)?;
+        self.normalized(backend,state,budget)
+    }
+
     fn project(&self, backend: &dyn Backend, state: Tensor, budget: usize) -> Result<Tensor, Error> {
-        let norm = backend.normalize_last(&state,self.final_norm,None,false,
-            self.config.block.epsilon,remaining(budget,&state)?)?;
-        drop(state);
+        let norm=self.normalized(backend,state,budget)?;
         backend.matmul(&norm,self.head,remaining(budget,&norm)?)
     }
 
