@@ -373,9 +373,9 @@ mod dialogue_bpe_regression {
     }
 }
 fn dialogue_trial(epochs:usize)->io::Result<String>{
-    dialogue_generalization(epochs)
+    dialogue_generalization(epochs,None)
 }
-fn dialogue_generalization(epochs:usize)->io::Result<String>{
+fn dialogue_generalization(epochs:usize,output:Option<&std::path::Path>)->io::Result<String>{
     use jarvis_native_reference::generation::{generate_incremental,GenerationConfig};
     const B:usize=64*1024*1024;
     if !(1..=100).contains(&epochs){return Err(io::Error::other("Epochs must be 1..100"));}
@@ -454,7 +454,47 @@ fn dialogue_generalization(epochs:usize)->io::Result<String>{
         report.push_str(&format!("Distinct answers: {}\n",distinct.len()));
         report.push_str(&format!("{}: {label} exact match {correct}/{total}; valid UTF-8 {valid}/{total}\n",if correct==total{"PASS"}else{"FAIL"}));
     }
+    if let Some(path)=output{
+        save_dialogue_bundle(path,&artifact,&best)?;
+        let (restored_tok,restored)=load_dialogue_bundle(path)?;
+        if restored.steps()!=t.steps() || restored_tok.to_artifact(B).map_err(err)?!=artifact || evaluate(&restored,validation)?.to_bits()!=va.to_bits(){return Err(io::Error::other("Bundle verification failed"));}
+        report.push_str("PASS: trained model and tokenizer restored\n");
+    }
     Ok(report)
+}
+const DIALOGUE_BUDGET:usize=64*1024*1024;
+fn save_dialogue_bundle(path:&std::path::Path,tokenizer:&[u8],weights:&[u8])->io::Result<()>{
+    let size=16usize.checked_add(tokenizer.len()).and_then(|n|n.checked_add(weights.len())).ok_or_else(||io::Error::other("Bundle size"))?;
+    if size>DIALOGUE_BUDGET{return Err(io::Error::other("Bundle budget"));}
+    let mut data=Vec::with_capacity(size);
+    data.extend_from_slice(b"JRVDLG01");
+    data.extend_from_slice(&(tokenizer.len() as u64).to_le_bytes());
+    data.extend_from_slice(tokenizer);
+    data.extend_from_slice(weights);
+    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(&data)?;
+    file.sync_all()
+}
+fn load_dialogue_bundle(path:&std::path::Path)->io::Result<(ByteBpe,jarvis_native_reference::training::FullModelTrainer)>{
+    let mut data=Vec::new();
+    std::fs::File::open(path)?.take(DIALOGUE_BUDGET as u64+1).read_to_end(&mut data)?;
+    if data.len()>DIALOGUE_BUDGET || data.len()<16 || &data[..8]!=b"JRVDLG01"{return Err(io::Error::other("Invalid dialogue bundle"));}
+    let n=usize::try_from(u64::from_le_bytes(data[8..16].try_into().unwrap())).map_err(io::Error::other)?;
+    let end=16usize.checked_add(n).filter(|&n|n<data.len()).ok_or_else(||io::Error::other("Invalid tokenizer length"))?;
+    let tok=ByteBpe::from_artifact(&data[16..end]).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    let t=jarvis_native_reference::training::FullModelTrainer::from_checkpoint(&data[end..],DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    if t.steps()==0{return Err(io::Error::other("No trained steps"));}
+    Ok((tok,t))
+}
+fn dialogue_answer(tok:&ByteBpe,t:&jarvis_native_reference::training::FullModelTrainer,q:&str)->io::Result<String>{
+    use jarvis_native_reference::{generation::{generate_incremental,GenerationConfig},tokenizer::{BOS,USER,EOS,ASSISTANT}};
+    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    if q.trim().is_empty() || q.len()>1024{return Err(io::Error::other("Invalid question"));}
+    let mut ids=vec![BOS,USER];
+    ids.extend(tok.encode(q,76).map_err(err)?);
+    ids.extend([EOS,ASSISTANT]);
+    let g=t.with_model(|model|generate_incremental(model,&CpuReference,&ids,GenerationConfig{sampling:Sampling{temperature:0.,top_k:0,top_p:1.,seed:42},max_new_tokens:48,eos:Some(EOS),forbidden:&[256,258,259,260,261,262],budget:DIALOGUE_BUDGET},&AtomicBool::new(false))).map_err(err)?;
+    String::from_utf8(decode_dialogue_tokens(tok,g.generated()).map_err(err)?).map_err(io::Error::other)
 }
 fn trial_epochs(line:&str)->Option<usize>{
     let n=line.strip_prefix("GET /api/dialogue-trial/")?.strip_suffix(" HTTP/1.1")?.parse::<usize>().ok()?;
@@ -499,6 +539,21 @@ fn serve(mut s:TcpStream)->io::Result<()>{
 fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     if !args.is_empty(){
+        if args.len()==3 && args[0]=="dialogue-save"{
+            let epochs=args[1].to_str().and_then(|s|s.parse::<usize>().ok()).ok_or_else(||io::Error::other("Invalid epochs"))?;
+            println!("{}",dialogue_generalization(epochs,Some(std::path::Path::new(&args[2])))?);return Ok(());
+        }
+        if args.len()==2 && args[0]=="dialogue-chat"{
+            let (tok,t)=load_dialogue_bundle(std::path::Path::new(&args[1]))?;
+            println!("JARVIS: trained experimental model; steps={}. /exit to quit",t.steps());
+            use std::io::BufRead;
+            for line in io::stdin().lock().lines(){
+                let q=line?;
+                if q.trim()=="/exit"{break;}
+                match dialogue_answer(&tok,&t,&q){Ok(a)=>println!("JARVIS: {a}"),Err(e)=>println!("FAIL: {e}")}
+            }
+            return Ok(());
+        }
         if args.len()==2 && args[0]=="dialogue-trial"{
             let epochs=args[1].to_str().and_then(|s|s.parse::<usize>().ok()).ok_or_else(||io::Error::other("Invalid epochs"))?;
             println!("{}",dialogue_trial(epochs)?);return Ok(());
