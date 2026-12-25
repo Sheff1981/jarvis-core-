@@ -545,6 +545,38 @@ fn dialogue_resume(input:&std::path::Path,corpus:&std::path::Path,output:&std::p
     Ok(format!("PASS: continued training; steps {start} -> {}; selected epoch {selected}\nOld training loss: {prior_loss:.6} -> {:.6}\nValidation loss: {baseline:.6} -> {:.6}\nNew training loss: {fresh_loss:.6} -> {best_loss:.6}",verified.steps(),loss(&verified,&prior)?,loss(&verified,&valid)?))
 }
 
+
+fn knowledge_validate(path:&std::path::Path)->io::Result<(String,bool)>{
+    use jarvis_native_reference::{generation::{generate_incremental,GenerationConfig},tokenizer::EOS};
+    let train=include_str!("../../corpora/knowledge-ru-v1/train.tsv");
+    let test=include_str!("../../corpora/knowledge-ru-v1/test.tsv");
+    dialogue_corpus_check(train,test,128)?;
+    let (tok,t)=load_dialogue_bundle(path)?;
+    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    let mut report=format!("Knowledge benchmark v1; checkpoint steps: {}\n",t.steps());
+    let mut correct=0;let mut total=0;let mut valid=0;let mut ended=0;
+    for line in test.lines(){
+        let (q,a)=line.split_once('\t').ok_or_else(||io::Error::other("Expected TSV"))?;
+        let (ids,targets)=bpe_instruction(&tok,q,a,128).map_err(err)?;
+        let prefix=targets.iter().position(Option::is_some).ok_or_else(||io::Error::other("Missing target"))?+1;
+        let g=t.with_model(|model|generate_incremental(model,&CpuReference,&ids[..prefix],GenerationConfig{sampling:Sampling{temperature:0.,top_k:0,top_p:1.,seed:42},max_new_tokens:48,eos:Some(EOS),forbidden:&[256,258,259,260,261,262],budget:DIALOGUE_BUDGET},&AtomicBool::new(false))).map_err(err)?;
+        let bytes=decode_dialogue_tokens(&tok,g.generated()).map_err(err)?;
+        let eos=g.generated().last()==Some(&EOS);
+        let utf8=std::str::from_utf8(&bytes).is_ok();
+        let ok=eos && bytes==a.as_bytes();
+        correct+=usize::from(ok);total+=1;valid+=usize::from(utf8);ended+=usize::from(eos);
+        report.push_str(&format!("Question: {q}\nExpected: {a}\nGenerated: {:?}\n{}\n",String::from_utf8_lossy(&bytes),if ok{"PASS"}else{"FAIL"}));
+    }
+    let passed=correct==total;
+    report.push_str(&format!("{}: exact {correct}/{total}; UTF-8 {valid}/{total}; EOS {ended}/{total}\n",if passed{"PASS"}else{"FAIL"}));
+    Ok((report,passed))
+}
+#[cfg(test)]
+#[test]
+fn knowledge_split_is_disjoint(){
+    assert_eq!(dialogue_corpus_check(include_str!("../../corpora/knowledge-ru-v1/train.tsv"),include_str!("../../corpora/knowledge-ru-v1/test.tsv"),128).unwrap(),(22,8));
+}
+
 fn dialogue_answer(tok:&ByteBpe,t:&jarvis_native_reference::training::FullModelTrainer,q:&str)->io::Result<String>{
     use jarvis_native_reference::{generation::{generate_incremental,GenerationConfig},tokenizer::{BOS,USER,EOS,ASSISTANT}};
     let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
@@ -612,6 +644,12 @@ fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     let bundle=if args.len()==2 && args[0]=="dialogue-serve"{Some(load_dialogue_bundle(std::path::Path::new(&args[1]))?)}else{None};
     if !args.is_empty() && bundle.is_none(){
+        if args.len()==2 && args[0]=="knowledge-validate"{
+            let (report,passed)=knowledge_validate(std::path::Path::new(&args[1]))?;
+            println!("{report}");
+            if !passed{return Err(io::Error::other("Knowledge exact-match gate failed"));}
+            return Ok(());
+        }
         if args.len()==5 && args[0]=="dialogue-resume"{
             let epochs=args[4].to_str().and_then(|s|s.parse::<usize>().ok()).ok_or_else(||io::Error::other("Invalid epochs"))?;
             println!("{}",dialogue_resume(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),std::path::Path::new(&args[3]),epochs)?);return Ok(());
