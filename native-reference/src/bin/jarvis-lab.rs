@@ -325,19 +325,25 @@ fn bpe_instruction(tok:&ByteBpe,q:&str,a:&str,limit:usize)->Result<(Vec<usize>,V
 }
 fn dialogue_trainer(vocab:usize)->Result<jarvis_native_reference::training::FullModelTrainer,jarvis_native_reference::Error>{
     use jarvis_native_reference::{training::{FullModelTrainer,AdamWConfig},language::ModelConfig,transformer::BlockConfig,storage::Tensor,tensor::Shape,initializer::{fill_decoder},Error};
-    const B:usize=8*1024*1024;
-    let layout=DecoderLayout{vocab:vocab as u64,hidden:16,heads:2,layers:1,ff:32};
+    const B:usize=64*1024*1024;
+    let layout=DecoderLayout{vocab:vocab as u64,hidden:64,heads:4,layers:4,ff:256};
     let reg=layout.registry(DType::F32,B as u64).map_err(|_|Error::Shape)?;
-    let names=["embedding","layers.0000.attention_norm","layers.0000.q","layers.0000.k","layers.0000.v","layers.0000.o","layers.0000.ffn_norm","layers.0000.gate","layers.0000.up","layers.0000.down","final_norm","head"];
+    let mut names=vec!["embedding".to_string()];
+    for i in 0..layout.layers {
+        for role in ["attention_norm","q","k","v","o","ffn_norm","gate","up","down"] {
+            names.push(format!("layers.{i:04}.{role}"));
+        }
+    }
+    names.extend(["final_norm".to_string(),"head".to_string()]);
     let mut weights=Vec::new();
     for name in names{
-        let p=reg.get(name).ok_or(Error::Shape)?;
+        let p=reg.get(&name).ok_or(Error::Shape)?;
         let mut v=vec![0.;p.elements as usize];
-        fill_decoder(&reg,name,42,0,&mut v).map_err(|_|Error::Shape)?;
+        fill_decoder(&reg,&name,42,0,&mut v).map_err(|_|Error::Shape)?;
         let dims=p.shape.iter().map(|&x|x as usize).collect::<Vec<_>>();
         weights.push(Tensor::from_f32(Shape::new(&dims)?,v,B)?);
     }
-    let trainer=FullModelTrainer::new(ModelConfig{block:BlockConfig{heads:2,epsilon:1e-5},max_context:128},weights,AdamWConfig{learning_rate:0.01,beta1:0.9,beta2:0.999,epsilon:1e-8,weight_decay:0.,clip_norm:Some(1.)},B)?;
+    let trainer=FullModelTrainer::new(ModelConfig{block:BlockConfig{heads:4,epsilon:1e-5},max_context:128},weights,AdamWConfig{learning_rate:0.001,beta1:0.9,beta2:0.999,epsilon:1e-8,weight_decay:0.,clip_norm:Some(1.)},B)?;
     Ok(trainer)
 }
 fn decode_dialogue_tokens(tok:&ByteBpe,ids:&[usize])->Result<Vec<u8>,jarvis_native_reference::Error>{
@@ -371,7 +377,7 @@ fn dialogue_trial(epochs:usize)->io::Result<String>{
 }
 fn dialogue_generalization(epochs:usize)->io::Result<String>{
     use jarvis_native_reference::generation::{generate_incremental,GenerationConfig};
-    const B:usize=8*1024*1024;
+    const B:usize=64*1024*1024;
     if !(1..=100).contains(&epochs){return Err(io::Error::other("Epochs must be 1..100"));}
     let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
     let train=include_str!("../../corpora/dialogue-ru-v2/train.tsv");
@@ -400,12 +406,20 @@ fn dialogue_generalization(epochs:usize)->io::Result<String>{
     let mut best_epoch=0;
     let mut best=t.checkpoint_bytes(B).map_err(|e|io::Error::other(format!("{e:?}")))?;
     let mut completed=0;
+    let mut rng=42u64;
+    let mut max_gradient=0.0f64;
     for epoch in 0..epochs{
-        let rows=train.lines().collect::<Vec<_>>();
-        for i in 0..rows.len(){let line=rows[(i+epoch)%rows.len()];
+        let mut rows=train.lines().collect::<Vec<_>>();
+        for i in (1..rows.len()).rev(){
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            rows.swap(i,(rng % (i as u64+1)) as usize);
+        }
+        for line in rows {
         let (q,a)=line.split_once('\t').unwrap();
         let (ids,targets)=bpe_instruction(&tok,q,a,128).map_err(err)?;
-        t.step(&ids,&targets,B).map_err(err)?;
+        let step=t.step(&ids,&targets,B).map_err(err)?;
+        if !step.gradient_norm.is_finite(){return Err(io::Error::other("Nonfinite gradient"));}
+        max_gradient=max_gradient.max(step.gradient_norm);
         }
         completed=epoch+1;
         let loss=evaluate(&t,validation)?;
@@ -418,22 +432,26 @@ fn dialogue_generalization(epochs:usize)->io::Result<String>{
     }
     t=jarvis_native_reference::training::FullModelTrainer::from_checkpoint(&best,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
     let after=evaluate(&t,train)?;let va=evaluate(&t,validation)?;
-    let mut report=format!("BPE vocabulary: {}\nBPE corpus bytes: {} -> {} tokens\nTraining steps: {}\nTrain loss: {before:.6} -> {after:.6}\nValidation loss: {vb:.6} -> {va:.6}\n",tok.vocab_size(),learned.input_bytes,learned.final_tokens,t.steps());
+    let mut report=format!("Architecture: 4 layers / 64 hidden / 4 heads / FFN 256\nParameters: {}\nMaximum gradient norm: {max_gradient:.6}\n",t.parameter_count());
+    report.push_str(&format!("BPE vocabulary: {}\nBPE corpus bytes: {} -> {} tokens\nTraining steps: {}\nTrain loss: {before:.6} -> {after:.6}\nValidation loss: {vb:.6} -> {va:.6}\n",tok.vocab_size(),learned.input_bytes,learned.final_tokens,t.steps()));
     report.push_str(&format!("Completed epochs: {completed}; selected epoch: {best_epoch}\n"));
     for (label,data) in [("training",train),("validation",validation),("held-out",test)]{
         let mut correct=0;let mut total=0;let mut valid=0;
+        let mut distinct=std::collections::BTreeSet::new();
         for line in data.lines(){
             let (q,a)=line.split_once('\t').unwrap();
             let (ids,targets)=bpe_instruction(&tok,q,a,128).map_err(err)?;
             let prefix=targets.iter().position(Option::is_some).unwrap()+1;
             let g=t.with_model(|model|generate_incremental(model,&CpuReference,&ids[..prefix],GenerationConfig{sampling:Sampling{temperature:0.,top_k:0,top_p:1.,seed:42},max_new_tokens:48,eos:Some(257),forbidden:&[256,258,259,260,261,262],budget:B},&AtomicBool::new(false))).map_err(err)?;
             let bytes=decode_dialogue_tokens(&tok,g.generated()).map_err(err)?;
+            distinct.insert(bytes.clone());
             let utf8=std::str::from_utf8(&bytes);
             valid+=usize::from(utf8.is_ok());
             let ok=bytes==a.as_bytes() && g.generated().last()==Some(&257);
             correct+=usize::from(ok);total+=1;
             report.push_str(&format!("{label}: {q}\nExpected: {a}\nGenerated: {:?}\nUTF-8: {}\n{}\n",String::from_utf8_lossy(&bytes),if utf8.is_ok(){"PASS"}else{"FAIL"},if ok{"PASS"}else{"FAIL"}));
         }
+        report.push_str(&format!("Distinct answers: {}\n",distinct.len()));
         report.push_str(&format!("{}: {label} exact match {correct}/{total}; valid UTF-8 {valid}/{total}\n",if correct==total{"PASS"}else{"FAIL"}));
     }
     Ok(report)
