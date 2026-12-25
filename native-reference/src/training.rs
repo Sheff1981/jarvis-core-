@@ -454,6 +454,192 @@ pub mod checkpoint {
     }
 }
 
+
+/// Deterministic next-token corpus training. Documents are independent; windows
+/// share one boundary token so no target transition disappears at a split.
+pub mod corpus {
+    use super::*;
+    use crate::tokenizer::{ByteBpe,BOS,EOS};
+    use std::{collections::HashSet,io::Read,path::Path,sync::atomic::{AtomicBool,Ordering}};
+
+    #[derive(Clone,Copy,Debug)]
+    pub struct CorpusLimits {
+        pub context:usize,
+        pub max_document_bytes:usize,
+        /// Total stored token IDs across both splits, including window boundaries.
+        pub max_total_tokens:usize,
+    }
+    #[derive(Debug)]
+    pub enum CorpusError { Model(Error), Io(std::io::Error), DuplicateDocument, InvalidText }
+    impl From<Error> for CorpusError{fn from(e:Error)->Self{Self::Model(e)}}
+    impl From<std::io::Error> for CorpusError{fn from(e:std::io::Error)->Self{Self::Io(e)}}
+    type Result<T>=std::result::Result<T,CorpusError>;
+
+    #[derive(Debug)]
+    pub struct Example { tokens:Vec<usize> }
+    impl Example {
+        pub fn inputs(&self)->&[usize]{&self.tokens[..self.tokens.len()-1]}
+        pub fn next_tokens(&self)->&[usize]{&self.tokens[1..]}
+        fn targets(&self,budget:usize)->Result<(Vec<Option<usize>>,usize)>{
+            let n=self.next_tokens().len();
+            let bytes=n.checked_mul(std::mem::size_of::<Option<usize>>()).ok_or(Error::Budget)?;
+            let left=budget.checked_sub(bytes).ok_or(Error::Budget)?;
+            let mut out=Vec::new();out.try_reserve_exact(n).map_err(|_|Error::Budget)?;
+            // BOS and role tokens cannot occur as targets in plain-text documents.
+            // EOS is intentionally supervised; literal role strings remain ordinary bytes.
+            out.extend(self.next_tokens().iter().map(|&id|Some(id)));
+            Ok((out,left))
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct Corpus {
+        train:Vec<Example>,
+        validation:Vec<Example>,
+        pub train_documents:usize,
+        pub validation_documents:usize,
+        pub stored_tokens:usize,
+        vocab:usize,
+        context:usize,
+    }
+    impl Corpus {
+        /// Explicit document-level splits; reject exact duplicate trimmed text
+        /// across or within splits. Similar/near-duplicate documents are not detected.
+        pub fn from_documents<'a>(
+            tokenizer:&ByteBpe,train:impl IntoIterator<Item=&'a str>,
+            validation:impl IntoIterator<Item=&'a str>,limits:CorpusLimits
+        )->Result<Self>{
+            if limits.context==0 || limits.context>1_000_001 || limits.max_document_bytes==0 {
+                return Err(Error::Shape.into());
+            }
+            let mut seen=HashSet::new();
+            let mut stored_tokens=0;
+            let (train,train_documents)=Self::split(tokenizer,train,limits,&mut seen,&mut stored_tokens)?;
+            let (validation,validation_documents)=Self::split(tokenizer,validation,limits,&mut seen,&mut stored_tokens)?;
+            if train.is_empty() || validation.is_empty(){return Err(Error::Shape.into());}
+            Ok(Self{train,validation,train_documents,validation_documents,stored_tokens,
+                vocab:tokenizer.vocab_size(),context:limits.context})
+        }
+        fn split<'a>(tokenizer:&ByteBpe,docs:impl IntoIterator<Item=&'a str>,limits:CorpusLimits,
+            seen:&mut HashSet<&'a str>,stored:&mut usize)->Result<(Vec<Example>,usize)>{
+            let mut examples=Vec::new();let mut count=0usize;
+            for raw in docs{
+                if raw.len()>limits.max_document_bytes{return Err(Error::Budget.into());}
+                let doc=raw.trim();
+                if doc.is_empty(){continue;}
+                seen.try_reserve(1).map_err(|_|Error::Budget)?;
+                if !seen.insert(doc){return Err(CorpusError::DuplicateDocument);}
+                let available=limits.max_total_tokens.checked_sub(*stored).ok_or(Error::Budget)?;
+                let cap=available.checked_sub(2).ok_or(Error::Budget)?;
+                let mut ids=tokenizer.encode(doc,cap)?;
+                ids.try_reserve_exact(2).map_err(|_|Error::Budget)?;
+                ids.insert(0,BOS);ids.push(EOS);
+                let mut start=0;
+                while start<ids.len()-1{
+                    let end=start.saturating_add(limits.context).min(ids.len()-1);
+                    let window=&ids[start..=end];
+                    *stored=stored.checked_add(window.len()).ok_or(Error::Budget)?;
+                    if *stored>limits.max_total_tokens{return Err(Error::Budget.into());}
+                    let mut tokens=Vec::new();tokens.try_reserve_exact(window.len()).map_err(|_|Error::Budget)?;
+                    tokens.extend_from_slice(window);
+                    examples.try_reserve(1).map_err(|_|Error::Budget)?;
+                    examples.push(Example{tokens});start=end;
+                }
+                count=count.checked_add(1).ok_or(Error::Budget)?;
+            }
+            Ok((examples,count))
+        }
+        /// UTF-8 files, one document per nonblank line. Combined raw byte cap
+        /// is separate from stored-token limits. No network access.
+        pub fn from_files(tokenizer:&ByteBpe,train:&Path,validation:&Path,
+            limits:CorpusLimits,max_file_bytes:usize)->Result<Self>{
+            fn read(path:&Path,limit:usize)->Result<String>{
+                let f=std::fs::File::open(path)?;
+                let length=usize::try_from(f.metadata()?.len()).map_err(|_|Error::Budget)?;
+                if length>limit{return Err(Error::Budget.into());}
+                let mut bytes=Vec::new();
+                bytes.try_reserve_exact(length).map_err(|_|Error::Budget)?;
+                f.take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1)).read_to_end(&mut bytes)?;
+                if bytes.len()>limit{return Err(Error::Budget.into());}
+                String::from_utf8(bytes).map_err(|_|CorpusError::InvalidText)
+            }
+            let a=read(train,max_file_bytes)?;
+            let b=read(validation,max_file_bytes-a.len())?;
+            Self::from_documents(tokenizer,a.lines(),b.lines(),limits)
+        }
+        pub fn training_examples(&self)->&[Example]{&self.train}
+        pub fn validation_examples(&self)->&[Example]{&self.validation}
+        fn check(&self,trainer:&FullModelTrainer)->Result<()>{
+            trainer.with_model(|m|{
+                if m.vocab_size()!=self.vocab || m.max_context()<self.context{return Err(Error::Shape);}
+                Ok(())
+            })?;
+            Ok(())
+        }
+        /// Run one window per optimizer step, in stable cyclic order.
+        /// Resume uses the trainer's completed step count; caller must use exactly
+        /// the same corpus and tokenizer, starting at step zero for a fresh run.
+        /// Earlier successful steps remain committed on error.
+        pub fn train_steps(&self,trainer:&mut FullModelTrainer,max_steps:usize,
+            budget:usize,cancelled:&AtomicBool)->Result<RunReport>{
+            self.check(trainer)?;
+            let mut report=RunReport{completed:0,supervised_tokens:0,mean_loss:None,accuracy:None,cancelled:false};
+            let mut totals=Totals::default();
+            for _ in 0..max_steps{
+                if cancelled.load(Ordering::Relaxed){report.cancelled=true;break;}
+                let i=(trainer.steps()%(self.train.len() as u64)) as usize;
+                let example=&self.train[i];
+                let (targets,work)=example.targets(budget)?;
+                let step=trainer.step(example.inputs(),&targets,work)?;
+                totals.add(step.metrics)?;
+                report.completed+=1;
+            }
+            if totals.tokens>0{
+                let m=totals.finish()?;
+                report.supervised_tokens=m.supervised_tokens;report.mean_loss=Some(m.loss);report.accuracy=Some(m.accuracy);
+            }
+            Ok(report)
+        }
+        /// Evaluate without updating any parameter or optimizer state.
+        pub fn evaluate(&self,trainer:&FullModelTrainer,validation:bool,budget:usize)->Result<Metrics>{
+            self.check(trainer)?;
+            let mut totals=Totals::default();
+            let examples=if validation{&self.validation}else{&self.train};
+            for example in examples{
+                let (targets,work)=example.targets(budget)?;
+                totals.add(trainer.evaluate(example.inputs(),&targets,work)?)?;
+            }
+            totals.finish()
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct RunReport{
+        pub completed:usize,
+        pub supervised_tokens:usize,
+        /// Token-weighted metrics before each committed update.
+        pub mean_loss:Option<f64>,
+        pub accuracy:Option<f64>,
+        pub cancelled:bool,
+    }
+    #[derive(Default)]
+    struct Totals{tokens:usize,loss:f64,accuracy:f64}
+    impl Totals{
+        fn add(&mut self,m:Metrics)->Result<()>{
+            self.tokens=self.tokens.checked_add(m.supervised_tokens).ok_or(Error::Budget)?;
+            self.loss+=m.loss*m.supervised_tokens as f64;
+            self.accuracy+=m.accuracy*m.supervised_tokens as f64;
+            if !self.loss.is_finite() || !self.accuracy.is_finite(){return Err(Error::NonFinite.into());}
+            Ok(())
+        }
+        fn finish(&self)->Result<Metrics>{
+            if self.tokens==0{return Err(Error::Shape.into());}
+            Ok(Metrics{supervised_tokens:self.tokens,loss:self.loss/self.tokens as f64,
+                accuracy:self.accuracy/self.tokens as f64})
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct HeadStep{
     pub metrics:Metrics,
@@ -519,6 +705,99 @@ mod tests{
     }
     fn synthetic_gradients(trainer:&FullModelTrainer)->Vec<Tensor>{
         trainer.weights().iter().map(|w|Tensor::zeros(w.shape().clone(),DType::F32,4096).unwrap()).collect()
+    }
+
+    fn corpus_model(vocab:usize)->FullModelTrainer{
+        use crate::storage::Tensor;
+        let mut seed=77u64;
+        let mut make=|dims:&[usize],norm:bool|{
+            let shape=Shape::new(dims).unwrap();
+            let values=(0..shape.elements()).map(|_|{
+                seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                if norm{1.0}else{((seed>>40) as f32/16777216.0-0.5)*0.4}
+            }).collect();
+            Tensor::from_f32(shape,values,FULL_BUDGET).unwrap()
+        };
+        let mut p=vec![make(&[vocab,4],false),make(&[4],true)];
+        for _ in 0..4{p.push(make(&[4,4],false));}
+        p.push(make(&[4],true));
+        p.push(make(&[4,8],false));p.push(make(&[4,8],false));p.push(make(&[8,4],false));
+        p.push(make(&[4],true));p.push(make(&[4,vocab],false));
+        FullModelTrainer::new(full_cfg(),p,AdamWConfig{learning_rate:0.025,clip_norm:Some(1.0),..config()},FULL_BUDGET).unwrap()
+    }
+
+    #[test] fn corpus_windows_and_no_cross_document_targets(){
+        use crate::tokenizer::{ByteBpe,BOS,EOS};
+        use corpus::{Corpus,CorpusLimits,CorpusError};
+        let tok=ByteBpe::new(&[]).unwrap();
+        let limits=CorpusLimits{context:2,max_document_bytes:32,max_total_tokens:12};
+        let c=Corpus::from_documents(&tok,["abcde"],["x"],limits).unwrap();
+        assert_eq!((c.train_documents,c.validation_documents,c.stored_tokens),(1,1,12));
+        let windows=c.training_examples();
+        assert_eq!(windows.len(),3);
+        assert_eq!(windows[0].inputs(),&[BOS,97]);
+        assert_eq!(windows[0].next_tokens(),&[97,98]);
+        assert_eq!(windows[1].inputs(),&[98,99]);
+        assert_eq!(windows[1].next_tokens(),&[99,100]);
+        assert_eq!(windows[2].inputs(),&[100,101]);
+        assert_eq!(windows[2].next_tokens(),&[101,EOS]);
+        assert_eq!(c.validation_examples()[0].inputs(),&[BOS,120]);
+        assert_eq!(c.validation_examples()[0].next_tokens(),&[120,EOS]);
+        assert!(matches!(Corpus::from_documents(&tok,["abcde"],["x"],CorpusLimits{max_total_tokens:11,..limits}),Err(CorpusError::Model(Error::Budget))));
+        assert!(matches!(Corpus::from_documents(&tok,["abc"],[" abc "],limits),Err(CorpusError::DuplicateDocument)));
+        assert!(Corpus::from_documents(&tok,[""],["x"],limits).is_err());
+    }
+
+    #[test] fn corpus_bilingual_training_validation_cancel_and_resume(){
+        use crate::tokenizer::ByteBpe;
+        use corpus::{Corpus,CorpusLimits};
+        use std::sync::atomic::{AtomicBool,Ordering};
+        let tok=ByteBpe::new(&[]).unwrap();
+        let corpus=Corpus::from_documents(&tok,["да","yes"],["нет","no"],
+            CorpusLimits{context:8,max_document_bytes:32,max_total_tokens:128}).unwrap();
+        let mut a=corpus_model(tok.vocab_size());
+        let before=corpus.evaluate(&a,false,FULL_BUDGET).unwrap();
+        let cancel=AtomicBool::new(true);
+        assert_eq!(corpus.train_steps(&mut a,1,FULL_BUDGET,&cancel).unwrap().completed,0);
+        assert_eq!(a.steps(),0);
+        cancel.store(false,Ordering::Relaxed);
+        let first=corpus.train_steps(&mut a,31,FULL_BUDGET,&cancel).unwrap();
+        assert_eq!(first.completed,31);
+        let bytes=a.checkpoint_bytes(FULL_BUDGET).unwrap();
+        let mut b=FullModelTrainer::from_checkpoint(&bytes,FULL_BUDGET).unwrap();
+        assert_eq!(corpus.train_steps(&mut a,89,FULL_BUDGET,&cancel).unwrap().completed,89);
+        assert_eq!(corpus.train_steps(&mut b,89,FULL_BUDGET,&cancel).unwrap().completed,89);
+        assert_eq!(a.checkpoint_bytes(FULL_BUDGET).unwrap(),b.checkpoint_bytes(FULL_BUDGET).unwrap());
+        let after=corpus.evaluate(&a,false,FULL_BUDGET).unwrap();
+        let fixed=a.checkpoint_bytes(FULL_BUDGET).unwrap();
+        let valid=corpus.evaluate(&a,true,FULL_BUDGET).unwrap();
+        assert_eq!(fixed,a.checkpoint_bytes(FULL_BUDGET).unwrap());
+        assert_eq!(after.supervised_tokens,9);assert_eq!(valid.supervised_tokens,10);
+        assert!(after.loss<before.loss*0.5,"{} -> {}",before.loss,after.loss);
+        assert!(valid.loss.is_finite());
+        println!("native bilingual training: loss {:.6} -> {:.6}; validation loss {:.6}",before.loss,after.loss,valid.loss);
+        assert_eq!(a.steps(),120);
+        let other=corpus_model(tok.vocab_size()+1);
+        assert!(corpus.evaluate(&other,true,FULL_BUDGET).is_err());
+    }
+
+    #[test] fn corpus_utf8_files_and_caps(){
+        use crate::tokenizer::ByteBpe;
+        use corpus::{Corpus,CorpusLimits,CorpusError};
+        use std::{fs,time::{SystemTime,UNIX_EPOCH}};
+        let id=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("jarvis-corpus-{}-{id}",std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let a=dir.join("train.txt");let b=dir.join("valid.txt");
+        fs::write(&a,"да\nyes\n").unwrap();fs::write(&b,"нет\nno\n").unwrap();
+        let n=(fs::metadata(&a).unwrap().len()+fs::metadata(&b).unwrap().len()) as usize;
+        let tok=ByteBpe::new(&[]).unwrap();let limits=CorpusLimits{context:8,max_document_bytes:32,max_total_tokens:128};
+        let c=Corpus::from_files(&tok,&a,&b,limits,n).unwrap();
+        assert_eq!((c.train_documents,c.validation_documents),(2,2));
+        assert!(matches!(Corpus::from_files(&tok,&a,&b,limits,n-1),Err(CorpusError::Model(Error::Budget))));
+        fs::write(&b,[255u8]).unwrap();
+        assert!(matches!(Corpus::from_files(&tok,&a,&b,limits,n),Err(CorpusError::InvalidText)));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test] fn checkpoint_resume_matches_uninterrupted(){
