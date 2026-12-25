@@ -1,0 +1,61 @@
+name: Native cognitive training
+on:
+  workflow_dispatch:
+    inputs:
+      epochs:
+        description: Training epochs (1-100)
+        required: true
+        default: '30'
+        type: string
+  push:
+    branches: [feature/native-model-init]
+    paths: ['.github/workflows/native-cognitive-training.yml']
+permissions:
+  contents: read
+concurrency:
+  group: native-cognitive-training-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      EPOCHS: ${{ inputs.epochs || '3' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate configuration
+        shell: bash
+        run: |
+          [[ "$EPOCHS" =~ ^([1-9]|[1-9][0-9]|100)$ ]]
+          mkdir -p training-output
+          git rev-parse HEAD > training-output/source-commit.txt
+          rustc --version > training-output/rust-version.txt
+          printf '%s\n' "$EPOCHS" > training-output/epochs.txt
+      - name: Build native engine
+        run: cargo build --release --locked --manifest-path native-reference/Cargo.toml --bin jarvis-lab
+      - name: Train
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo run --release --locked --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- cognitive-save "$EPOCHS" training-output/jarvis-cognitive.jrv 2>&1 | tee training-output/training.log
+          test -s training-output/jarvis-cognitive.jrv
+          (cd training-output && sha256sum jarvis-cognitive.jrv > SHA256SUMS)
+      - name: Evaluate
+        shell: bash
+        run: |
+          set +e
+          cargo run --release --locked --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- cognitive-validate training-output/jarvis-cognitive.jrv > training-output/evaluation.log 2>&1
+          result=$?
+          cat training-output/evaluation.log
+          echo "$result" > training-output/evaluation-exit-code.txt
+          exit "$result"
+      - name: Preserve results even when cognitive gate fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-cognitive-${{ github.run_id }}-${{ github.run_attempt }}
+          path: training-output/
+          retention-days: 7
+          if-no-files-found: warn
