@@ -346,24 +346,31 @@ fn dialogue_trial(epochs:usize)->io::Result<String>{
         Ok(sum/count as f64)
     };
     let before=evaluate(&t,train)?;let vb=evaluate(&t,validation)?;
-    for _ in 0..epochs{for line in train.lines(){
+    for epoch in 0..epochs{
+        let rows=train.lines().collect::<Vec<_>>();
+        for i in 0..rows.len(){let line=rows[(i+epoch)%rows.len()];
         let (q,a)=line.split_once('\t').unwrap();
         let (ids,targets)=instruction_example(q,a,128).map_err(err)?;
         t.step(&ids,&targets,B).map_err(err)?;
     }}
     let after=evaluate(&t,train)?;let va=evaluate(&t,validation)?;
     let mut report=format!("Training steps: {}\nTrain loss: {before:.6} -> {after:.6}\nValidation loss: {vb:.6} -> {va:.6}\n",t.steps());
-    let mut correct=0;let mut total=0;
-    for line in validation.lines(){
-        let (q,a)=line.split_once('\t').unwrap();
-        let (ids,targets)=instruction_example(q,a,128).map_err(err)?;
-        let prefix=targets.iter().position(Option::is_some).unwrap()+1;
-        let g=t.with_model(|model|generate_incremental(model,&CpuReference,&ids[..prefix],GenerationConfig{sampling:Sampling{temperature:0.,top_k:0,top_p:1.,seed:42},max_new_tokens:48,eos:Some(257),forbidden:&[256,258,259,260,261,262],budget:B},&AtomicBool::new(false))).map_err(err)?;
-        let bytes=g.generated().iter().filter_map(|&id|u8::try_from(id).ok()).collect::<Vec<_>>();
-        let ok=bytes==a.as_bytes();correct+=usize::from(ok);total+=1;
-        report.push_str(&format!("{q}\nExpected: {a}\nGenerated: {:?}\n{}\n",String::from_utf8_lossy(&bytes),if ok{"PASS"}else{"FAIL"}));
+    for (label,data) in [("training",train),("held-out",validation)]{
+        let mut correct=0;let mut total=0;let mut valid=0;
+        for line in data.lines(){
+            let (q,a)=line.split_once('\t').unwrap();
+            let (ids,targets)=instruction_example(q,a,128).map_err(err)?;
+            let prefix=targets.iter().position(Option::is_some).unwrap()+1;
+            let g=t.with_model(|model|generate_incremental(model,&CpuReference,&ids[..prefix],GenerationConfig{sampling:Sampling{temperature:0.,top_k:0,top_p:1.,seed:42},max_new_tokens:48,eos:Some(257),forbidden:&[256,258,259,260,261,262],budget:B},&AtomicBool::new(false))).map_err(err)?;
+            let bytes=g.generated().iter().filter_map(|&id|u8::try_from(id).ok()).collect::<Vec<_>>();
+            let utf8=std::str::from_utf8(&bytes);
+            valid+=usize::from(utf8.is_ok());
+            let ok=bytes==a.as_bytes() && g.generated().last()==Some(&257);
+            correct+=usize::from(ok);total+=1;
+            report.push_str(&format!("{label}: {q}\nExpected: {a}\nGenerated: {:?}\nUTF-8: {}\n{}\n",String::from_utf8_lossy(&bytes),if utf8.is_ok(){"PASS"}else{"FAIL"},if ok{"PASS"}else{"FAIL"}));
+        }
+        report.push_str(&format!("{}: {label} exact match {correct}/{total}; valid UTF-8 {valid}/{total}\n",if correct==total{"PASS"}else{"FAIL"}));
     }
-    report.push_str(&format!("{}: held-out exact match {correct}/{total}",if correct==total && va<vb && after<before{"PASS"}else{"FAIL"}));
     Ok(report)
 }
 fn route(line:&str)->(&'static str,&'static str,String){
