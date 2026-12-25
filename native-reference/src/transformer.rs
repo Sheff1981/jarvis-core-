@@ -1,0 +1,172 @@
+//! Decoder-only pre-norm Transformer block, reference forward pass.
+//! Weights are borrowed; the forward budget covers intermediate tensor
+//! payloads and the selected backend's per-operation allocation budget.
+use crate::{backend::Backend, storage::{DType, Tensor}, Error};
+
+#[derive(Clone, Copy, Debug)]
+pub struct BlockConfig {
+    pub heads: usize,
+    pub epsilon: f32,
+}
+
+pub struct BlockWeights<'a> {
+    pub attention_norm: &'a Tensor,
+    pub q: &'a Tensor,
+    pub k: &'a Tensor,
+    pub v: &'a Tensor,
+    pub o: &'a Tensor,
+    pub ffn_norm: &'a Tensor,
+    pub gate: &'a Tensor,
+    pub up: &'a Tensor,
+    pub down: &'a Tensor,
+}
+
+fn check(t: &Tensor, dims: &[usize]) -> Result<(), Error> {
+    if t.dtype() != DType::F32 || t.shape().dims() != dims {
+        return Err(Error::Shape);
+    }
+    Ok(())
+}
+
+// The caller owns x and weights. Only already-live temporaries are deducted;
+// individual Backend calls account for their own output and scratch storage.
+fn available(budget: usize, live: &[&Tensor]) -> Result<usize, Error> {
+    live.iter().try_fold(budget, |left, t| {
+        left.checked_sub(t.shape().bytes(4)?).ok_or(Error::Budget)
+    })
+}
+
+impl BlockWeights<'_> {
+    /// Input/output: [sequence, hidden]. Projection matrices: [in, out].
+    /// Full causal sequence (no KV cache); offset sets the RoPE start position.
+    pub fn forward(
+        &self, backend: &dyn Backend, config: BlockConfig,
+        x: &Tensor, position_offset: usize, budget: usize,
+    ) -> Result<Tensor, Error> {
+        let d = x.shape().dims();
+        if d.len() != 2 || x.dtype() != DType::F32 {
+            return Err(Error::Shape);
+        }
+        let (seq, hidden) = (d[0], d[1]);
+        if config.heads == 0 || hidden % config.heads != 0
+            || (hidden / config.heads) % 2 != 0
+            || !config.epsilon.is_finite() || config.epsilon <= 0.0
+            || position_offset.checked_add(seq - 1).map_or(true, |v| v > 1_000_000)
+        {
+            return Err(Error::Shape);
+        }
+        check(self.attention_norm, &[hidden])?;
+        check(self.ffn_norm, &[hidden])?;
+        for w in [self.q, self.k, self.v, self.o] {
+            check(w, &[hidden, hidden])?;
+        }
+        let gd = self.gate.shape().dims();
+        if gd.len() != 2 { return Err(Error::Shape); }
+        let ff = gd[1];
+        check(self.gate, &[hidden, ff])?;
+        check(self.up, &[hidden, ff])?;
+        check(self.down, &[ff, hidden])?;
+
+        let norm = backend.normalize_last(x, self.attention_norm, None, false, config.epsilon, budget)?;
+        let q0 = backend.matmul(&norm, self.q, available(budget, &[&norm])?)?;
+        let q = backend.rope(&q0, config.heads, position_offset, available(budget, &[&norm, &q0])?)?;
+        drop(q0);
+        let k0 = backend.matmul(&norm, self.k, available(budget, &[&norm, &q])?)?;
+        let k = backend.rope(&k0, config.heads, position_offset, available(budget, &[&norm, &q, &k0])?)?;
+        drop(k0);
+        let v = backend.matmul(&norm, self.v, available(budget, &[&norm, &q, &k])?)?;
+        drop(norm);
+
+        let context = backend.attention(&q, &k, &v, config.heads, true, 0,
+            available(budget, &[&q, &k, &v])?)?;
+        drop((q,k,v));
+        let projected = backend.matmul(&context, self.o, available(budget, &[&context])?)?;
+        drop(context);
+        let residual = backend.add(x, &projected, available(budget, &[&projected])?)?;
+        drop(projected);
+
+        let norm = backend.normalize_last(&residual, self.ffn_norm, None, false, config.epsilon,
+            available(budget, &[&residual])?)?;
+        let gate = backend.matmul(&norm, self.gate, available(budget, &[&residual, &norm])?)?;
+        let up = backend.matmul(&norm, self.up, available(budget, &[&residual, &norm, &gate])?)?;
+        drop(norm);
+        let activated = backend.swiglu(&gate, &up, available(budget, &[&residual, &gate, &up])?)?;
+        drop((gate,up));
+        let down = backend.matmul(&activated, self.down, available(budget, &[&residual, &activated])?)?;
+        drop(activated);
+        backend.add(&residual, &down, available(budget, &[&residual, &down])?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{backend::CpuReference, storage::Storage, tensor::Shape};
+    fn t(d: &[usize], v: &[f32]) -> Tensor {
+        Tensor::from_f32(Shape::new(d).unwrap(), v.to_vec(), 1024).unwrap()
+    }
+    fn values(t: &Tensor) -> &[f32] {
+        match t.storage() { Storage::F32(v) => v, _ => panic!("expected FP32") }
+    }
+    fn close(a: f32,b: f32) { assert!((a-b).abs()<2e-5, "{a} != {b}"); }
+    fn cfg() -> BlockConfig { BlockConfig { heads: 1, epsilon: 1e-5 } }
+    fn weights<'a>(scale: &'a Tensor, attn: &'a Tensor, ff: &'a Tensor) -> BlockWeights<'a> {
+        BlockWeights { attention_norm: scale, q: attn, k: attn, v: attn, o: attn,
+            ffn_norm: scale, gate: ff, up: ff, down: ff }
+    }
+    #[test] fn zero_weights_identity() {
+        let x=t(&[2,2], &[1.,2.,3.,4.]); let s=t(&[2], &[1.,1.]); let z=t(&[2,2], &[0.;4]);
+        let out=weights(&s,&z,&z).forward(&CpuReference,cfg(),&x,0,1024).unwrap();
+        assert_eq!(out.shape(),x.shape());
+        assert_eq!(values(&out),values(&x));
+    }
+    #[test] fn single_token_attention_residual() {
+        let x=t(&[1,2], &[1.,0.]); let s=t(&[2], &[1.,1.]);
+        let id=t(&[2,2], &[1.,0.,0.,1.]); let z=t(&[2,2], &[0.;4]);
+        let out=weights(&s,&id,&z).forward(&CpuReference,cfg(),&x,77,1024).unwrap();
+        close(values(&out)[0],1.+(0.5_f32+1e-5).sqrt().recip());
+        close(values(&out)[1],0.);
+    }
+    #[test] fn feedforward_residual() {
+        let x=t(&[1,2], &[1.,0.]); let s=t(&[2], &[1.,1.]);
+        let id=t(&[2,2], &[1.,0.,0.,1.]); let z=t(&[2,2], &[0.;4]);
+        let out=weights(&s,&z,&id).forward(&CpuReference,cfg(),&x,0,1024).unwrap();
+        let n=(0.5_f32+1e-5).sqrt().recip();
+        close(values(&out)[0],1.+n*n/(1.+(-n).exp()));
+        close(values(&out)[1],0.);
+    }
+    #[test] fn prefix_invariant_and_multiple_blocks() {
+        let x=t(&[3,2], &[1.,2.,3.,4.,5.,6.]); let prefix=t(&[2,2], &[1.,2.,3.,4.]);
+        let s=t(&[2], &[1.,1.]); let id=t(&[2,2], &[1.,0.,0.,1.]);
+        let w=weights(&s,&id,&id);
+        let full=w.forward(&CpuReference,cfg(),&x,0,1024).unwrap();
+        let short=w.forward(&CpuReference,cfg(),&prefix,0,1024).unwrap();
+        assert_eq!(&values(&full)[..4],values(&short));
+        let second=w.forward(&CpuReference,cfg(),&full,0,1024).unwrap();
+        assert_eq!(second.shape(),x.shape());
+        assert_ne!(values(&second),values(&full));
+    }
+    #[test] fn rectangular_ffn_and_budget() {
+        let x=t(&[2,2], &[1.,2.,3.,4.]); let s=t(&[2], &[1.,1.]);
+        let id=t(&[2,2], &[1.,0.,0.,1.]); let up=t(&[2,3], &[0.;6]); let down=t(&[3,2], &[0.;6]);
+        let w=BlockWeights { gate:&up, up:&up, down:&down, ..weights(&s,&id,&id) };
+        assert!(matches!(w.forward(&CpuReference,cfg(),&x,0,143),Err(Error::Budget)));
+        let y=w.forward(&CpuReference,cfg(),&x,0,144).unwrap();
+        assert_eq!(y.shape(),x.shape());
+    }
+    #[test] fn validation() {
+        let x=t(&[2,2], &[1.,2.,3.,4.]); let s=t(&[2], &[1.,1.]); let id=t(&[2,2], &[1.,0.,0.,1.]);
+        let w=weights(&s,&id,&id);
+        for c in [BlockConfig{heads:0,..cfg()},BlockConfig{heads:2,..cfg()},BlockConfig{epsilon:0.,..cfg()},BlockConfig{epsilon:f32::NAN,..cfg()}] {
+            assert!(matches!(w.forward(&CpuReference,c,&x,0,1024),Err(Error::Shape)));
+        }
+        assert!(matches!(w.forward(&CpuReference,cfg(),&x,usize::MAX,1024),Err(Error::Shape)));
+        let a=t(&[2], &[1.,2.]);
+        assert!(matches!(w.forward(&CpuReference,cfg(),&a,0,1024),Err(Error::Shape)));
+        let bad=BlockWeights{q:&a,..weights(&s,&id,&id)};
+        assert!(matches!(bad.forward(&CpuReference,cfg(),&x,0,1024),Err(Error::Shape)));
+        let quant=Tensor::zeros(Shape::new(&[2,2]).unwrap(),DType::I8,8).unwrap();
+        let bad=BlockWeights{down:&quant,..weights(&s,&id,&id)};
+        assert!(matches!(bad.forward(&CpuReference,cfg(),&x,0,1024),Err(Error::Shape)));
+    }
+}
