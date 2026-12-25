@@ -498,3 +498,5 @@ mod session_tests{
         assert!(tiny.step(&CpuReference,0).is_err());assert!(tiny.is_empty());
     }
 }
+
+impl IncrementalSession<'_,'_>{pub(crate) fn scratch_budget(&self)->usize{self.scratch}}
