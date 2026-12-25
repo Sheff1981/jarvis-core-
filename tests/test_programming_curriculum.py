@@ -68,3 +68,49 @@ class ProgrammingCurriculumTests(unittest.TestCase):
             self.assertEqual(evaluate_holdout(lambda _: "false", path, expected_sha256=digest)["passed"], 0)
             with self.assertRaises(ValueError):
                 evaluate_holdout(answer, path, expected_sha256="wrong")
+
+    def test_strict_course_build_uses_only_original_course(self):
+        import hashlib
+        import json
+        from jarvis.programming_curriculum import build_course_dataset
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            holdout = root / "holdout.json"
+            raw = json.dumps({"schema": 1, "cases": [
+                {"id": "held", "prompt": "Evaluate a separate expression", "expected": "holdout-only-marker"}
+            ]}).encode()
+            holdout.write_bytes(raw)
+            opts = dict(expected_course_sha256=course_digest(), holdout_path=holdout,
+                        expected_holdout_sha256=hashlib.sha256(raw).hexdigest(),
+                        acquired_at="2025-01-01", reviewed_by="fixture-reviewer",
+                        owner_approved=True, rights_confirmed=True, privacy_reviewed=True)
+            out = root / "dataset"
+            with self.assertRaises(PermissionError):
+                build_course_dataset(out, **dict(opts, rights_confirmed=False))
+            self.assertFalse(out.exists())
+            result = build_course_dataset(out, **opts)
+            self.assertEqual(result["dataset"]["examples"], len(LESSONS))
+            self.assertTrue(result["same_snapshot_reproducible"])
+            self.assertFalse(result["holdout_exported"])
+            for p in out.iterdir():
+                self.assertNotIn(b"holdout-only-marker", p.read_bytes())
+            with self.assertRaises(FileExistsError):
+                build_course_dataset(out, **opts)
+
+    def test_strict_course_build_rejects_holdout_overlap(self):
+        import hashlib
+        import json
+        from jarvis.programming_curriculum import build_course_dataset
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            holdout = root / "holdout.json"
+            raw = json.dumps({"schema": 1, "cases": [
+                {"id": "held", "prompt": LESSONS[0].task, "expected": 0}
+            ]}).encode()
+            holdout.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                build_course_dataset(root / "dataset", expected_course_sha256=course_digest(),
+                    holdout_path=holdout, expected_holdout_sha256=hashlib.sha256(raw).hexdigest(),
+                    acquired_at="2025-01-01", reviewed_by="fixture-reviewer",
+                    owner_approved=True, rights_confirmed=True, privacy_reviewed=True)
+            self.assertFalse((root / "dataset").exists())

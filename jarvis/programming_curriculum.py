@@ -6,11 +6,14 @@ must never be passed to the existing practice runner as an untrusted program.
 import argparse
 import hashlib
 import json
+import shutil
+import tempfile
 from pathlib import Path
 from unicodedata import normalize
 from dataclasses import dataclass
 
 from jarvis.dialogue_corpus import DialogueCorpus, dialogue_digest
+from jarvis.dataset_factory import export_dataset, verify_dataset
 from jarvis.python_practice_runner import PythonPracticeRunner
 
 
@@ -274,10 +277,8 @@ def stage_course(db_path, *, consent=False, expected_sha256):
 
 
 
-def evaluate_holdout(ask, path, *, expected_sha256):
-    """Score private output-prediction tasks; do not execute model-produced code."""
-    if not callable(ask):
-        raise TypeError("ask must be callable")
+def _read_holdout(path, expected_sha256):
+    """Validate private holdout without evaluating or exporting answers."""
     file = Path(path)
     if file.is_symlink() or not file.is_file() or file.stat().st_size > 65536:
         raise ValueError("Invalid holdout file")
@@ -292,7 +293,7 @@ def evaluate_holdout(ask, path, *, expected_sha256):
         raise ValueError("Invalid holdout cases")
     def normal(text):
         return " ".join(normalize("NFKC", text).casefold().split())
-    training = {normal(item.task) for item in LESSONS}
+    training = {normal(text) for item in LESSONS for text in (item.task, item.answer)}
     ids, prompts = set(), set()
     for case in cases:
         if (not isinstance(case, dict) or set(case) != {"id", "prompt", "expected"}
@@ -302,6 +303,15 @@ def evaluate_holdout(ask, path, *, expected_sha256):
             raise ValueError("Duplicate or invalid holdout case")
         ids.add(case["id"])
         prompts.add(normal(case["prompt"]))
+        json.dumps(case["expected"], allow_nan=False)
+    return cases
+
+
+def evaluate_holdout(ask, path, *, expected_sha256):
+    """Score private output-prediction tasks; do not execute model-produced code."""
+    if not callable(ask):
+        raise TypeError("ask must be callable")
+    cases = _read_holdout(path, expected_sha256)
     results = []
     for case in cases:
         try:
@@ -318,6 +328,62 @@ def evaluate_holdout(ask, path, *, expected_sha256):
     return {"total": len(results), "passed": sum(r["passed"] for r in results),
             "holdout_sha256": expected_sha256, "results": results,
             "weight_training_performed": False}
+
+
+
+def build_course_dataset(output_dir, *, expected_course_sha256, holdout_path,
+                         expected_holdout_sha256, acquired_at, reviewed_by,
+                         owner_approved=False, rights_confirmed=False, privacy_reviewed=False):
+    """Build only the exact separately approved original teaching course.
+
+    A fresh temporary DialogueCorpus is used, never a live memory database.
+    The private holdout is checked for exact normalized overlap and never exported.
+    The operator's attestations, not the software, establish training permission.
+    """
+    if not all(flag is True for flag in (owner_approved, rights_confirmed, privacy_reviewed)):
+        raise PermissionError("Explicit course approval, rights and privacy review required")
+    if expected_course_sha256 != course_digest():
+        raise ValueError("Course checksum mismatch")
+    holdout = _read_holdout(holdout_path, expected_holdout_sha256)
+    target = Path(output_dir)
+    if target.exists() or target.is_symlink():
+        raise FileExistsError("Dataset must be a new directory")
+    reference = verify_references(owner_approved=True)
+    if reference["passed"] != reference["lessons"]:
+        raise ValueError("Reference solution verification failed")
+    with tempfile.TemporaryDirectory(prefix="jarvis-course-") as directory:
+        root = Path(directory)
+        db = root / "course.db"
+        staged = stage_course(db, consent=True, expected_sha256=expected_course_sha256)
+        corpus = DialogueCorpus(db)
+        if staged["added"] != len(LESSONS):
+            raise ValueError("Incomplete course staging")
+        for item in staged["examples"]:
+            if not corpus.review(item["digest"], approved=True):
+                raise ValueError("Course review failed")
+            corpus.authorize_training(item["digest"], license_id="LicenseRef-Owner-Training-Grant",
+                source_ref=item["source_ref"], group_id=item["group_id"], acquired_at=acquired_at,
+                reviewed_by=reviewed_by, rights_confirmed=True, privacy_reviewed=True)
+        if len(corpus.training_rows()) != len(LESSONS):
+            raise ValueError("Incomplete rights review")
+        first, second = root / "first", root / "second"
+        manifest = export_dataset(db, first)
+        repeat = export_dataset(db, second)
+        if manifest != repeat or any(p.read_bytes() != (second / p.name).read_bytes() for p in first.iterdir()):
+            raise ValueError("Same-snapshot reproducibility check failed")
+        target.mkdir()
+        try:
+            for file in first.iterdir():
+                shutil.copyfile(file, target / file.name)
+            verify_dataset(target, manifest["dataset_sha256"])
+        except BaseException:
+            shutil.rmtree(target)
+            raise
+    return {"course": COURSE_ID, "course_sha256": expected_course_sha256,
+            "dataset": manifest, "reference_lessons_passed": reference["passed"],
+            "reference_tests": reference["tests"], "holdout_cases": len(holdout),
+            "holdout_sha256": expected_holdout_sha256, "holdout_exported": False,
+            "same_snapshot_reproducible": True, "weight_training_performed": False}
 
 
 def main():
