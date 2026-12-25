@@ -2,7 +2,7 @@
 use std::{io::{self,Read,Write},net::{TcpListener,TcpStream},time::Duration};
 use jarvis_native_reference::{parameters::{DecoderLayout,DType},checkpoint,inference::ResidentModel,backend::CpuReference,initializer::Init,generation::{Sampling,TextConfig},tokenizer::ByteBpe};
 use std::sync::atomic::AtomicBool;
-const PAGE:&str=r#"<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>JARVIS LAB</title><style>body{background:#101820;color:#d9e8ef;font:16px system-ui;max-width:720px;margin:40px auto;padding:20px}h1{color:#65d5ff}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#192934;padding:20px;border-radius:12px}button{padding:12px;border:0;border-radius:8px;background:#65d5ff;color:#101820}</style><h1>JARVIS LAB</h1><p>Native Rust · System Diagnostics</p><pre id="status">Проверка...</pre><button id="refresh">Обновить диагностику</button><p>Экспериментальная генерация: веса случайные, осмысленных ответов пока нет.</p><input id="prompt" maxlength="64" placeholder="Введите текст"><button id="send">Тест ядра</button><pre id="answer"></pre><button id="train">Тест обучения (12 шагов)</button><pre id="training"></pre><label>Эпохи <input id="epochs" type="number" min="1" max="100" value="30"></label><button id="trial">Русский диалог: эксперимент</button><pre id="trialresult"></pre><script>async function refresh(){try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error(r.status);document.getElementById('status').textContent=JSON.stringify(await r.json(),null,2)}catch(e){document.getElementById('status').textContent='FAIL: '+e.message}}document.getElementById('refresh').onclick=refresh;refresh();document.getElementById("send").onclick=async()=>{const a=document.getElementById("answer");try{const bytes=new TextEncoder().encode(document.getElementById("prompt").value);const hex=Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");const r=await fetch("/api/generate/"+hex);a.textContent=await r.text()}catch(e){a.textContent=e.message}};document.getElementById("train").onclick=async()=>{const b=document.getElementById("train"),a=document.getElementById("training");b.disabled=true;a.textContent="Обучение...";try{a.textContent=await (await fetch("/api/training-test",{cache:"no-store"})).text()}catch(e){a.textContent=e.message}finally{b.disabled=false}};document.getElementById("trial").onclick=async()=>{const b=document.getElementById("trial"),a=document.getElementById("trialresult");b.disabled=true;a.textContent="Обучение...";try{a.textContent=await (await fetch("/api/dialogue-trial/"+encodeURIComponent(document.getElementById("epochs").value),{cache:"no-store"})).text()}catch(e){a.textContent=e.message}finally{b.disabled=false}}</script></html>"#;
+const PAGE:&str=r#"<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>JARVIS LAB</title><style>body{background:#101820;color:#d9e8ef;font:16px system-ui;max-width:720px;margin:40px auto;padding:20px}h1{color:#65d5ff}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#192934;padding:20px;border-radius:12px}button{padding:12px;border:0;border-radius:8px;background:#65d5ff;color:#101820}</style><h1>JARVIS LAB</h1><p>Native Rust · System Diagnostics</p><h2>JARVIS — обученная модель</h2><p>Экспериментальный чат, без памяти диалога.</p><input id="chatprompt" maxlength="512" placeholder="Напиши Джарвису"><button id="chat">Отправить</button><pre id="chatlog"></pre><pre id="status">Проверка...</pre><button id="refresh">Обновить диагностику</button><p>Экспериментальная генерация: веса случайные, осмысленных ответов пока нет.</p><input id="prompt" maxlength="64" placeholder="Введите текст"><button id="send">Тест ядра</button><pre id="answer"></pre><button id="train">Тест обучения (12 шагов)</button><pre id="training"></pre><label>Эпохи <input id="epochs" type="number" min="1" max="100" value="30"></label><button id="trial">Русский диалог: эксперимент</button><pre id="trialresult"></pre><script>document.getElementById("chat").onclick=async()=>{const b=document.getElementById("chat"),p=document.getElementById("chatprompt"),a=document.getElementById("chatlog");const q=p.value;if(!q.trim())return;b.disabled=true;try{const hex=Array.from(new TextEncoder().encode(q),x=>x.toString(16).padStart(2,"0")).join("");const r=await fetch("/api/chat/"+hex,{cache:"no-store"});const answer=await r.text();a.textContent=(a.textContent+"\nВы: "+q+"\n"+(r.ok?"JARVIS: ":"FAIL: ")+answer+"\n").slice(-16000);p.value=""}catch(e){a.textContent=e.message}finally{b.disabled=false}};async function refresh(){try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error(r.status);document.getElementById('status').textContent=JSON.stringify(await r.json(),null,2)}catch(e){document.getElementById('status').textContent='FAIL: '+e.message}}document.getElementById('refresh').onclick=refresh;refresh();document.getElementById("send").onclick=async()=>{const a=document.getElementById("answer");try{const bytes=new TextEncoder().encode(document.getElementById("prompt").value);const hex=Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");const r=await fetch("/api/generate/"+hex);a.textContent=await r.text()}catch(e){a.textContent=e.message}};document.getElementById("train").onclick=async()=>{const b=document.getElementById("train"),a=document.getElementById("training");b.disabled=true;a.textContent="Обучение...";try{a.textContent=await (await fetch("/api/training-test",{cache:"no-store"})).text()}catch(e){a.textContent=e.message}finally{b.disabled=false}};document.getElementById("trial").onclick=async()=>{const b=document.getElementById("trial"),a=document.getElementById("trialresult");b.disabled=true;a.textContent="Обучение...";try{a.textContent=await (await fetch("/api/dialogue-trial/"+encodeURIComponent(document.getElementById("epochs").value),{cache:"no-store"})).text()}catch(e){a.textContent=e.message}finally{b.disabled=false}}</script></html>"#;
 fn experiment(hex:&str)->Result<String,String>{
     if hex.len()>128 || hex.len()%2!=0 || !hex.bytes().all(|b|b.is_ascii_hexdigit()){return Err("Invalid prompt".into());}
     let bytes=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16)).collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
@@ -521,7 +521,20 @@ fn route(line:&str)->(&'static str,&'static str,String){
         _=>("404 Not Found","text/plain","Not found".into())
     }
 }
-fn serve(mut s:TcpStream)->io::Result<()>{
+type DialogueBundle=(ByteBpe,jarvis_native_reference::training::FullModelTrainer);
+fn chat_route(line:&str,bundle:Option<&DialogueBundle>)->(&'static str,&'static str,String){
+    const KIND:&str="text/plain; charset=utf-8";
+    if let Some(hex)=line.strip_prefix("GET /api/chat/").and_then(|s|s.strip_suffix(" HTTP/1.1")){
+        let Some((tok,t))=bundle else{return ("503 Service Unavailable",KIND,"Model not loaded".into());};
+        if hex.is_empty() || hex.len()>2048 || hex.len()%2!=0 || !hex.bytes().all(|b|b.is_ascii_hexdigit()){return ("400 Bad Request",KIND,"Invalid prompt".into());}
+        let q=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16)).collect::<Result<Vec<_>,_>>().ok().and_then(|b|String::from_utf8(b).ok());
+        return match q{Some(q)=>match dialogue_answer(tok,t,&q){Ok(a)=>("200 OK",KIND,a),Err(e)=>("400 Bad Request",KIND,e.to_string())},None=>("400 Bad Request",KIND,"Invalid UTF-8".into())};
+    }
+    let (status,kind,mut body)=route(line);
+    if let Some((_,t))=bundle{if kind=="application/json"{body=body.replace("\"dialogue_connected\":false","\"dialogue_connected\":true");body.pop();body.push_str(&format!(",\"dialogue_parameters\":{},\"dialogue_steps\":{}}}",t.parameter_count(),t.steps()));}}
+    (status,kind,body)
+}
+fn serve(mut s:TcpStream,bundle:Option<&DialogueBundle>)->io::Result<()>{
     s.set_read_timeout(Some(Duration::from_secs(3)))?;
     s.set_write_timeout(Some(Duration::from_secs(3)))?;
     let start=std::time::Instant::now();
@@ -532,13 +545,14 @@ fn serve(mut s:TcpStream)->io::Result<()>{
     }
     if req.len()>8192{return Ok(());}
     let line=std::str::from_utf8(&req).ok().and_then(|x|x.split("\r\n").next()).unwrap_or("");
-    let (status,kind,body)=route(line);
+    let (status,kind,body)=chat_route(line,bundle);
     write!(s,"HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n",body.len())?;
     s.write_all(body.as_bytes())
 }
 fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
-    if !args.is_empty(){
+    let bundle=if args.len()==2 && args[0]=="dialogue-serve"{Some(load_dialogue_bundle(std::path::Path::new(&args[1]))?)}else{None};
+    if !args.is_empty() && bundle.is_none(){
         if args.len()==3 && args[0]=="dialogue-save"{
             let epochs=args[1].to_str().and_then(|s|s.parse::<usize>().ok()).ok_or_else(||io::Error::other("Invalid epochs"))?;
             println!("{}",dialogue_generalization(epochs,Some(std::path::Path::new(&args[2])))?);return Ok(());
@@ -595,7 +609,7 @@ fn main()->io::Result<()>{
     }
     let listener=TcpListener::bind("127.0.0.1:8777")?;
     println!("JARVIS LAB http://127.0.0.1:8777");
-    for s in listener.incoming(){match s{Ok(s)=>{if let Err(e)=serve(s){eprintln!("request: {e}");}},Err(e)=>eprintln!("accept: {e}")}}
+    for s in listener.incoming(){match s{Ok(s)=>{if let Err(e)=serve(s,bundle.as_ref()){eprintln!("request: {e}");}},Err(e)=>eprintln!("accept: {e}")}}
     Ok(())
 }
 #[cfg(test)]
@@ -737,3 +751,7 @@ fn browser_epoch_bounds(){
     assert_eq!(trial_epochs("GET /api/dialogue-trial/30 HTTP/1.1"),Some(30));
     for n in ["0","101","abc"]{assert_eq!(route(&format!("GET /api/dialogue-trial/{n} HTTP/1.1")).0,"400 Bad Request");}
 }
+
+#[cfg(test)]
+#[test]
+fn chat_requires_loaded_model(){assert_eq!(chat_route("GET /api/chat/6869 HTTP/1.1",None).0,"503 Service Unavailable");assert_eq!(chat_route("GET / HTTP/1.1",None).0,"200 OK");}
