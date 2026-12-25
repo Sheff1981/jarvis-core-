@@ -41,6 +41,45 @@ fn remaining(budget: usize, live: &Tensor) -> Result<usize, Error> {
     budget.checked_sub(live.shape().bytes(4)?).ok_or(Error::Budget)
 }
 
+
+#[derive(Debug)]
+pub struct LayerGrad {
+    pub attention_norm:Tensor,
+    pub q:Tensor,pub k:Tensor,pub v:Tensor,pub o:Tensor,
+    pub ffn_norm:Tensor,pub gate:Tensor,pub up:Tensor,pub down:Tensor,
+}
+impl LayerGrad {
+    /// Stable parameter order, matching BlockWeights.
+    pub fn tensors(&self)->[&Tensor;9] {
+        [&self.attention_norm,&self.q,&self.k,&self.v,&self.o,
+         &self.ffn_norm,&self.gate,&self.up,&self.down]
+    }
+}
+
+#[derive(Debug)]
+pub struct ModelGrad {
+    pub embedding:Tensor,
+    pub blocks:Vec<LayerGrad>,
+    pub final_norm:Tensor,
+    pub head:Tensor,
+    pub metrics:crate::training::Metrics,
+}
+
+// Budget for owned numeric payloads. Borrowed weights and IDs are excluded.
+struct Free(usize);
+impl Free {
+    fn hold(&mut self,t:&Tensor)->Result<(),Error>{
+        self.0=self.0.checked_sub(t.shape().bytes(4)?).ok_or(Error::Budget)?;
+        Ok(())
+    }
+    fn release(&mut self,t:Tensor)->Result<(),Error>{
+        let size=t.shape().bytes(4)?;
+        drop(t);
+        self.0=self.0.checked_add(size).ok_or(Error::Budget)?;
+        Ok(())
+    }
+}
+
 impl<'a> LanguageModel<'a> {
     pub fn new(
         config: ModelConfig, embedding: &'a Tensor, blocks: &'a [BlockWeights<'a>],
@@ -84,7 +123,7 @@ impl<'a> LanguageModel<'a> {
 
     /// Budget covers owned activation payloads plus per-op scratch;
     /// caller-owned model weights and token IDs are not included.
-    fn encode(&self, backend: &dyn Backend, ids: &[usize], budget: usize) -> Result<Tensor, Error> {
+    fn embed(&self, ids: &[usize], budget: usize) -> Result<Tensor, Error> {
         if ids.is_empty() || ids.len() > self.config.max_context
             || ids.iter().any(|&id| id >= self.vocab) {
             return Err(Error::Shape);
@@ -98,12 +137,80 @@ impl<'a> LanguageModel<'a> {
             let start = id * self.hidden;
             data.extend_from_slice(&table[start..start+self.hidden]);
         }
-        let mut state = Tensor::from_f32(shape,data,budget)?;
+        Tensor::from_f32(shape,data,budget)
+    }
+
+    fn encode(&self, backend: &dyn Backend, ids: &[usize], budget: usize) -> Result<Tensor, Error> {
+        let mut state=self.embed(ids,budget)?;
         for layer in self.blocks {
             let next = layer.forward(backend,self.config.block,&state,0,remaining(budget,&state)?)?;
             state = next;
         }
         Ok(state)
+    }
+
+
+    /// Mean next-token loss and gradients of every independent parameter group.
+    /// CPU reference training: layer inputs are retained; each block recomputes
+    /// its own activations during backward. Parameters are not modified.
+    pub fn loss_backward(&self,ids:&[usize],targets:&[Option<usize>],budget:usize)->Result<ModelGrad,Error>{
+        use crate::{backend::CpuReference,backward::{matmul_backward,rms_norm_backward,embedding_backward},
+            training::cross_entropy,transformer::BlockGrad};
+        if ids.len()!=targets.len() || targets.iter().all(Option::is_none)
+            || targets.iter().flatten().any(|&id|id>=self.vocab){
+            return Err(Error::Shape);
+        }
+        let b=CpuReference;
+        let mut free=Free(budget);
+        let mut tape:Vec<Tensor>=Vec::new();
+        tape.try_reserve_exact(self.blocks.len().checked_add(1).ok_or(Error::Budget)?).map_err(|_|Error::Budget)?;
+        let embedding=self.embed(ids,free.0)?;
+        free.hold(&embedding)?;
+        tape.push(embedding);
+        for layer in self.blocks{
+            let input=tape.last().ok_or(Error::Shape)?;
+            let output=layer.forward(&b,self.config.block,input,0,free.0)?;
+            free.hold(&output)?;
+            tape.push(output);
+        }
+        let last=tape.pop().ok_or(Error::Shape)?;
+        let norm=b.normalize_last(&last,self.final_norm,None,false,self.config.block.epsilon,free.0)?;
+        free.hold(&norm)?;
+        let logits=b.matmul(&norm,self.head,free.0)?;
+        free.hold(&logits)?;
+        let loss=cross_entropy(&logits,targets,free.0)?;
+        free.hold(&loss.gradient)?;
+        free.release(logits)?;
+        let metrics=loss.metrics;
+
+        let proj=matmul_backward(&norm,self.head,&loss.gradient,free.0)?;
+        free.hold(&proj.first)?;free.hold(&proj.second)?;
+        free.release(norm)?;free.release(loss.gradient)?;
+        let head=proj.second;
+        let normgrad=rms_norm_backward(&last,self.final_norm,&proj.first,self.config.block.epsilon,free.0)?;
+        free.hold(&normgrad.first)?;free.hold(&normgrad.second)?;
+        free.release(last)?;free.release(proj.first)?;
+        let final_norm=normgrad.second;
+        let mut dy=normgrad.first;
+
+        let mut blocks=Vec::new();
+        blocks.try_reserve_exact(self.blocks.len()).map_err(|_|Error::Budget)?;
+        for layer in self.blocks.iter().rev(){
+            let input=tape.pop().ok_or(Error::Shape)?;
+            let BlockGrad{input:dx,attention_norm,q,k,v,o,ffn_norm,gate,up,down}=
+                layer.backward(self.config.block,&input,&dy,0,free.0)?;
+            let grad=LayerGrad{attention_norm,q,k,v,o,ffn_norm,gate,up,down};
+            free.hold(&dx)?;
+            for tensor in grad.tensors(){free.hold(tensor)?;}
+            free.release(input)?;free.release(dy)?;
+            dy=dx;
+            blocks.push(grad);
+        }
+        blocks.reverse();
+        let embedding=embedding_backward(ids,&dy,self.vocab,free.0)?;
+        free.hold(&embedding)?;
+        free.release(dy)?;
+        Ok(ModelGrad{embedding,blocks,final_norm,head,metrics})
     }
 
     fn normalized(&self, backend: &dyn Backend, state: Tensor, budget: usize) -> Result<Tensor, Error> {
@@ -148,6 +255,99 @@ impl<'a> LanguageModel<'a> {
 
 #[cfg(test)]
 mod tests {
+    // Distinct parameters in each layer; no shared storage hides a gradient.
+    fn parameters()->Vec<Tensor>{
+        let mut p=vec![t(&[3,2],&[0.4,-0.2,0.2,0.7,-0.1,0.5])];
+        for l in 0..2 {
+            p.push(t(&[2],&[1.0,0.8]));
+            for j in 0..4 {
+                let v=0.07*(j+l+1) as f32;
+                p.push(t(&[2,2],&[0.2+v,-0.1,0.3,-0.15+v]));
+            }
+            p.push(t(&[2],&[0.9,1.1]));
+            p.push(t(&[2,3],&[0.2,-0.1,0.4,0.1,0.3,-0.2]));
+            p.push(t(&[2,3],&[-0.3,0.2,0.1,0.2,-0.4,0.3]));
+            p.push(t(&[3,2],&[0.1,-0.2,0.3,0.4,-0.1,0.2]));
+        }
+        p.push(t(&[2],&[0.95,1.05]));
+        p.push(t(&[2,3],&[0.2,-0.3,0.4,0.1,0.3,-0.2]));
+        p
+    }
+    fn layer(p:&[Tensor])->BlockWeights<'_>{
+        BlockWeights{attention_norm:&p[0],q:&p[1],k:&p[2],v:&p[3],o:&p[4],
+            ffn_norm:&p[5],gate:&p[6],up:&p[7],down:&p[8]}
+    }
+    const TRAIN_BUDGET:usize=1<<20;
+    const IDS:[usize;3]=[0,1,0];
+    const TARGETS:[Option<usize>;3]=[Some(1),None,Some(2)];
+    fn loss(p:&[Tensor])->f64{
+        let layers=[layer(&p[1..10]),layer(&p[10..19])];
+        let m=LanguageModel::new(cfg(),&p[0],&layers,&p[19],&p[20]).unwrap();
+        let logits=m.logits(&CpuReference,&IDS,TRAIN_BUDGET).unwrap();
+        crate::training::cross_entropy(&logits,&TARGETS,TRAIN_BUDGET).unwrap().metrics.loss
+    }
+    fn gradients(p:&[Tensor])->ModelGrad{
+        let layers=[layer(&p[1..10]),layer(&p[10..19])];
+        let m=LanguageModel::new(cfg(),&p[0],&layers,&p[19],&p[20]).unwrap();
+        m.loss_backward(&IDS,&TARGETS,TRAIN_BUDGET).unwrap()
+    }
+    fn flat_grad(g:&ModelGrad)->Vec<&Tensor>{
+        let mut ts=vec![&g.embedding];
+        for l in &g.blocks{ts.extend(l.tensors());}
+        ts.extend([&g.final_norm,&g.head]);ts
+    }
+    #[test] fn full_model_all_parameters_finite_difference(){
+        let p=parameters();let g=gradients(&p);
+        assert_eq!(g.blocks.len(),2);
+        assert_eq!(g.metrics.supervised_tokens,2);
+        assert!((g.metrics.loss-loss(&p)).abs()<1e-10);
+        let grads=flat_grad(&g);
+        assert_eq!(grads.len(),p.len());
+        for (i,(w,dw)) in p.iter().zip(grads).enumerate(){
+            assert_eq!(w.shape(),dw.shape());
+            for (j,&analytic) in values(dw).unwrap().iter().enumerate(){
+                let shifted=|delta:f32|{
+                    let mut data=values(w).unwrap().to_vec();data[j]+=delta;
+                    let actual=data[j]-values(w).unwrap()[j];
+                    let changed:Vec<Tensor>=p.iter().enumerate().map(|(k,old)|
+                        if k==i{t(w.shape().dims(),&data)}else{t(old.shape().dims(),values(old).unwrap())}).collect();
+                    (loss(&changed),actual)
+                };
+                let (lp,dp)=shifted(0.001);let (lm,dm)=shifted(-0.001);
+                let numeric=(lp-lm)/(dp-dm) as f64;
+                assert!((numeric-analytic as f64).abs()<2e-3,"parameter {i}, element {j}: {numeric} vs {analytic}");
+            }
+        }
+        // Unused embedding row receives no gradient.
+        assert_eq!(&values(&g.embedding).unwrap()[4..],&[0.,0.]);
+    }
+
+    #[test] fn full_model_gradient_step_lowers_loss(){
+        let p=parameters();let g=gradients(&p);let before=g.metrics.loss;
+        let grads=flat_grad(&g);
+        let updated:Vec<Tensor>=p.iter().zip(grads).map(|(w,dw)|{
+            let next:Vec<f32>=values(w).unwrap().iter().zip(values(dw).unwrap())
+                .map(|(&a,&b)|a-0.05*b).collect();
+            t(w.shape().dims(),&next)
+        }).collect();
+        assert_ne!(values(&p[0]).unwrap(),values(&updated[0]).unwrap());
+        assert_ne!(values(&p[4]).unwrap(),values(&updated[4]).unwrap());
+        assert_ne!(values(&p[18]).unwrap(),values(&updated[18]).unwrap());
+        assert_ne!(values(&p[20]).unwrap(),values(&updated[20]).unwrap());
+        let after=loss(&updated);
+        assert!(after<before,"one full gradient step: {before} -> {after}");
+    }
+
+    #[test] fn full_model_budget_and_targets(){
+        let p=parameters();let layers=[layer(&p[1..10]),layer(&p[10..19])];
+        let m=LanguageModel::new(cfg(),&p[0],&layers,&p[19],&p[20]).unwrap();
+        assert!(matches!(m.loss_backward(&IDS,&TARGETS,1),Err(Error::Budget)));
+        assert!(matches!(m.loss_backward(&IDS,&[None;3],TRAIN_BUDGET),Err(Error::Shape)));
+        assert!(matches!(m.loss_backward(&IDS,&[Some(3),None,None],TRAIN_BUDGET),Err(Error::Shape)));
+        assert!(matches!(m.loss_backward(&IDS,&[Some(1)],TRAIN_BUDGET),Err(Error::Shape)));
+        assert!(matches!(m.loss_backward(&[0,3,0],&TARGETS,TRAIN_BUDGET),Err(Error::Shape)));
+    }
+
     use super::*;
     use crate::backend::CpuReference;
 
