@@ -343,11 +343,16 @@ pub fn stream_text(model:&LanguageModel<'_>,backend:&dyn Backend,tokenizer:&Byte
     if model.vocab_size()!=tokenizer.vocab_size(){return Err(Error::Shape);}
     let mut ids=tokenizer.encode(prompt,model.max_context()-1)?;
     ids.try_reserve_exact(1).map_err(|_|Error::Budget)?;ids.insert(0,BOS);
-    let prompt_bytes=ids.capacity().checked_mul(size_of::<usize>()).ok_or(Error::Budget)?;
+    stream_ids(model,backend,tokenizer,&ids,config,cancelled,emit)
+}
+fn stream_ids(model:&LanguageModel<'_>,backend:&dyn Backend,tokenizer:&ByteBpe,ids:&[usize],
+    config:TextConfig,cancelled:&AtomicBool,mut emit:impl FnMut(&str)->Result<(),Error>
+)->Result<(Generation,usize),Error>{
+    let prompt_bytes=ids.len().checked_mul(size_of::<usize>()).ok_or(Error::Budget)?;
     // Reserve the maximum per-token decode allocation separately from model scratch.
     let budget=config.budget.checked_sub(prompt_bytes).and_then(|b|b.checked_sub(config.max_output_bytes)).ok_or(Error::Budget)?;
     let mut utf8=Utf8Stream::default();let mut used=0usize;
-    let generation=generate_incremental_with(model,backend,&ids,GenerationConfig{
+    let generation=generate_incremental_with(model,backend,ids,GenerationConfig{
         sampling:config.sampling,max_new_tokens:config.max_new_tokens,eos:Some(EOS),
         forbidden:&[BOS,SYSTEM,USER,ASSISTANT,TOOL,PAD],budget,
     },cancelled,|id|{
@@ -373,5 +378,64 @@ mod stream_tests{
     }
     #[test]fn callback_error(){
         assert!(matches!(Utf8Stream::default().push(b"A",&mut |_|Err(Error::Budget)),Err(Error::Budget)));
+    }
+}
+
+#[derive(Clone,Copy,Debug)]
+pub struct Turn<'a>{pub user:&'a str,pub assistant:&'a str}
+/// Keep the system instruction and current user message; retain newest complete
+/// historical turns that fit. Control tokens are inserted only by this template.
+pub fn dialogue_prompt(tokenizer:&ByteBpe,system:&str,history:&[Turn<'_>],user:&str,limit:usize)->Result<Vec<usize>,Error>{
+    if limit<6 || user.is_empty(){return Err(Error::Shape);}
+    let sys=tokenizer.encode(system,limit-6)?;
+    let left=limit.checked_sub(6+sys.len()).ok_or(Error::Budget)?;
+    let current=tokenizer.encode(user,left)?;
+    let mut remaining=left.checked_sub(current.len()).ok_or(Error::Budget)?;
+    let mut selected=Vec::new();
+    for turn in history.iter().rev(){
+        if remaining<4{break;}
+        let u=match tokenizer.encode(turn.user,remaining-4){Ok(x)=>x,Err(Error::Budget)=>break,Err(e)=>return Err(e)};
+        let a=match tokenizer.encode(turn.assistant,remaining-4-u.len()){Ok(x)=>x,Err(Error::Budget)=>break,Err(e)=>return Err(e)};
+        remaining-=4+u.len()+a.len();
+        selected.push((u,a));
+    }
+    let mut ids=Vec::new();
+    ids.try_reserve_exact(limit-remaining).map_err(|_|Error::Budget)?;
+    ids.extend([BOS,SYSTEM]);ids.extend(sys);ids.push(EOS);
+    for (u,a) in selected.into_iter().rev(){
+        ids.push(USER);ids.extend(u);ids.push(EOS);
+        ids.push(ASSISTANT);ids.extend(a);ids.push(EOS);
+    }
+    ids.push(USER);ids.extend(current);ids.extend([EOS,ASSISTANT]);
+    Ok(ids)
+}
+/// Streaming conversation using caller-owned history. Reserve generation space
+/// before selecting history; no persistent state is modified.
+pub fn stream_dialogue(model:&LanguageModel<'_>,backend:&dyn Backend,tokenizer:&ByteBpe,
+    system:&str,history:&[Turn<'_>],user:&str,config:TextConfig,cancelled:&AtomicBool,
+    emit:impl FnMut(&str)->Result<(),Error>)->Result<(Generation,usize),Error>{
+    if model.vocab_size()!=tokenizer.vocab_size(){return Err(Error::Shape);}
+    let limit=model.max_context().checked_sub(config.max_new_tokens).ok_or(Error::Budget)?;
+    if limit.checked_mul(size_of::<usize>()*3).ok_or(Error::Budget)?>config.budget{return Err(Error::Budget);}
+    let ids=dialogue_prompt(tokenizer,system,history,user,limit)?;
+    stream_ids(model,backend,tokenizer,&ids,config,cancelled,emit)
+}
+#[cfg(test)]
+mod dialogue_tests{
+    use super::*;
+    #[test]fn roles_and_unicode(){
+        let t=ByteBpe::new(&[]).unwrap();
+        let ids=dialogue_prompt(&t,"S",&[],"Я",32).unwrap();
+        assert_eq!(ids,vec![BOS,SYSTEM,83,EOS,USER,208,175,EOS,ASSISTANT]);
+    }
+    #[test]fn newest_complete_turn(){
+        let t=ByteBpe::new(&[]).unwrap();
+        let h=[Turn{user:"a",assistant:"b"},Turn{user:"c",assistant:"d"}];
+        let ids=dialogue_prompt(&t,"s",&h,"u",14).unwrap();
+        assert_eq!(ids,vec![BOS,SYSTEM,115,EOS,USER,99,EOS,ASSISTANT,100,EOS,USER,117,EOS,ASSISTANT]);
+    }
+    #[test]fn required_context(){
+        let t=ByteBpe::new(&[]).unwrap();
+        assert!(dialogue_prompt(&t,"system",&[],"user",7).is_err());
     }
 }
