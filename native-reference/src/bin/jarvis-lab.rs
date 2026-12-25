@@ -1,13 +1,28 @@
 #![forbid(unsafe_code)]
 use std::{io::{self,Read,Write},net::{TcpListener,TcpStream},time::Duration};
-use jarvis_native_reference::parameters::{DecoderLayout,DType};
-const PAGE:&str=r#"<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>JARVIS LAB</title><style>body{background:#101820;color:#d9e8ef;font:16px system-ui;max-width:720px;margin:40px auto;padding:20px}h1{color:#65d5ff}pre{white-space:pre-wrap;background:#192934;padding:20px;border-radius:12px}button{padding:12px;border:0;border-radius:8px;background:#65d5ff;color:#101820}</style><h1>JARVIS LAB</h1><p>Native Rust · System Diagnostics</p><pre id="status">Проверка...</pre><button id="refresh">Обновить диагностику</button><p>Диалог пока не подключён. Обученных весов нет.</p><script>async function refresh(){try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error(r.status);document.getElementById('status').textContent=JSON.stringify(await r.json(),null,2)}catch(e){document.getElementById('status').textContent='FAIL: '+e.message}}document.getElementById('refresh').onclick=refresh;refresh()</script></html>"#;
+use jarvis_native_reference::{parameters::{DecoderLayout,DType},checkpoint,inference::ResidentModel,backend::CpuReference,initializer::Init,generation::{Sampling,TextConfig},tokenizer::ByteBpe};
+use std::sync::atomic::AtomicBool;
+const PAGE:&str=r#"<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>JARVIS LAB</title><style>body{background:#101820;color:#d9e8ef;font:16px system-ui;max-width:720px;margin:40px auto;padding:20px}h1{color:#65d5ff}pre{white-space:pre-wrap;background:#192934;padding:20px;border-radius:12px}button{padding:12px;border:0;border-radius:8px;background:#65d5ff;color:#101820}</style><h1>JARVIS LAB</h1><p>Native Rust · System Diagnostics</p><pre id="status">Проверка...</pre><button id="refresh">Обновить диагностику</button><p>Экспериментальная генерация: веса случайные, осмысленных ответов пока нет.</p><input id="prompt" maxlength="64" placeholder="Введите текст"><button id="send">Тест ядра</button><pre id="answer"></pre><script>async function refresh(){try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error(r.status);document.getElementById('status').textContent=JSON.stringify(await r.json(),null,2)}catch(e){document.getElementById('status').textContent='FAIL: '+e.message}}document.getElementById('refresh').onclick=refresh;refresh();document.getElementById("send").onclick=async()=>{const a=document.getElementById("answer");try{const bytes=new TextEncoder().encode(document.getElementById("prompt").value);const hex=Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");const r=await fetch("/api/generate/"+hex);a.textContent=await r.text()}catch(e){a.textContent=e.message}}</script></html>"#;
+fn experiment(hex:&str)->Result<String,String>{
+    if hex.len()>128 || hex.len()%2!=0 || !hex.bytes().all(|b|b.is_ascii_hexdigit()){return Err("Invalid prompt".into());}
+    let bytes=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16)).collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+    let prompt=String::from_utf8(bytes).map_err(|e|e.to_string())?;
+    let tok=ByteBpe::new(&[]).map_err(|e|format!("{e:?}"))?;
+    let layout=DecoderLayout{vocab:tok.vocab_size() as u64,hidden:16,heads:2,layers:1,ff:32};
+    let reg=layout.registry(DType::F32,u64::MAX).map_err(|e|format!("{e:?}"))?;
+    let mut data=Vec::new();
+    checkpoint::save_initialized(&mut data,&reg,4096,42,|name|if name.ends_with("norm"){Init::One}else{Init::Normal{std:0.02}}).map_err(|e|e.to_string())?;
+    let model=ResidentModel::load(&mut &data[..],layout,4096,8*1024*1024).map_err(|e|format!("{e:?}"))?;
+    let t=model.generate_text(&CpuReference,&tok,&prompt,96,TextConfig{sampling:Sampling{temperature:0.,top_k:0,top_p:1.,seed:42},max_new_tokens:8,budget:8*1024*1024,max_output_bytes:64},&AtomicBool::new(false)).map_err(|e|format!("{e:?}"))?;
+    Ok(format!("PASS: native inference\\nUNTRAINED MODEL\\nTokens: {:?}\\nBytes: {:?}\\nText (lossy): {:?}",t.generation.generated(),t.bytes,String::from_utf8_lossy(&t.bytes)))
+}
 fn route(line:&str)->(&'static str,&'static str,String){
+    if let Some(hex)=line.strip_prefix("GET /api/generate/").and_then(|s|s.strip_suffix(" HTTP/1.1")){return match experiment(hex){Ok(s)=>("200 OK","text/plain; charset=utf-8",s),Err(e)=>("400 Bad Request","text/plain; charset=utf-8",e)};}
     match line{
         "GET / HTTP/1.1"|"GET / HTTP/1.0"=>("200 OK","text/html; charset=utf-8",PAGE.into()),
         "GET /api/status HTTP/1.1"|"GET /api/status HTTP/1.0"=>{
             match DecoderLayout::BILLION.registry(DType::F32,u64::MAX){
-                Ok(r)=>("200 OK","application/json",format!(r#"{{"server":"PASS","registry":"PASS","parameters":{},"fp32_bytes":{},"trained_weights":false,"dialogue_connected":false,"voice_connected":false}}"#,r.elements(),r.bytes())),
+                Ok(r)=>("200 OK","application/json",format!(r#"{{"server":"PASS","registry":"PASS","parameters":{},"fp32_bytes":{},"trained_weights":false,"experimental_inference":true,"dialogue_connected":false,"voice_connected":false}}"#,r.elements(),r.bytes())),
                 Err(_)=>("500 Internal Server Error","text/plain","FAIL registry".into())
             }
         },
@@ -39,5 +54,6 @@ fn main()->io::Result<()>{
 mod tests{
     use super::*;
     #[test]fn status_is_real_registry(){let (s,_,b)=route("GET /api/status HTTP/1.1");assert_eq!(s,"200 OK");assert!(b.contains("1032931328"));assert!(b.contains(r#""trained_weights":false"#));}
+    #[test]fn inference_route(){assert_eq!(route("GET /api/generate/6869 HTTP/1.1").0,"200 OK");assert_eq!(route("GET /api/generate/zz HTTP/1.1").0,"400 Bad Request");}
     #[test]fn routes(){assert_eq!(route("GET / HTTP/1.1").0,"200 OK");assert_eq!(route("POST / HTTP/1.1").0,"404 Not Found");}
 }
