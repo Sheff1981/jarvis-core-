@@ -16,7 +16,7 @@ fn experiment(hex:&str)->Result<String,String>{
     let t=model.generate_text(&CpuReference,&tok,&prompt,96,TextConfig{sampling:Sampling{temperature:0.,top_k:0,top_p:1.,seed:42},max_new_tokens:8,budget:8*1024*1024,max_output_bytes:64},&AtomicBool::new(false)).map_err(|e|format!("{e:?}"))?;
     Ok(format!("PASS: native inference\nUNTRAINED MODEL\nTokens: {:?}\nBytes: {:?}\nText (lossy): {:?}",t.generation.generated(),t.bytes,String::from_utf8_lossy(&t.bytes)))
 }
-fn training_experiment()->Result<String,jarvis_native_reference::Error>{
+fn training_experiment(path:Option<&std::path::Path>)->Result<String,jarvis_native_reference::Error>{
     use jarvis_native_reference::{training::{FullModelTrainer,AdamWConfig},language::ModelConfig,transformer::BlockConfig,storage::Tensor,tensor::Shape,initializer::{fill_decoder},Error};
     const B:usize=8*1024*1024;
     let layout=DecoderLayout{vocab:263,hidden:8,heads:2,layers:1,ff:16};
@@ -35,12 +35,21 @@ fn training_experiment()->Result<String,jarvis_native_reference::Error>{
     let before=trainer.evaluate(&ids,&targets,B)?.loss;
     for _ in 0..12{trainer.step(&ids,&targets,B)?;}
     let after=trainer.evaluate(&ids,&targets,B)?.loss;
-    Ok(format!("{}: native training\nParameters: {}\nSteps: {}\nLoss before: {:.6}\nLoss after: {:.6}\nSynthetic training only; weights not saved",if after<before{"PASS"}else{"FAIL"},trainer.parameter_count(),trainer.steps(),before,after))
+    let mut persistence=String::from("Synthetic training only; weights not saved");
+    if let Some(path)=path{
+        if after>=before{return Err(Error::Shape);}
+        trainer.save_checkpoint(path,B).map_err(|_|Error::Shape)?;
+        let restored=FullModelTrainer::load_checkpoint(path,B,B).map_err(|_|Error::Shape)?;
+        let loss=restored.evaluate(&ids,&targets,B)?.loss;
+        if restored.steps()!=trainer.steps() || loss.to_bits()!=after.to_bits(){return Err(Error::Shape);}
+        persistence=format!("PASS: checkpoint restored; steps={}, loss={:.6}",restored.steps(),loss);
+    }
+    Ok(format!("{}: native training\nParameters: {}\nSteps: {}\nLoss before: {:.6}\nLoss after: {:.6}\n{persistence}",if after<before{"PASS"}else{"FAIL"},trainer.parameter_count(),trainer.steps(),before,after))
 }
 fn route(line:&str)->(&'static str,&'static str,String){
     if let Some(hex)=line.strip_prefix("GET /api/generate/").and_then(|s|s.strip_suffix(" HTTP/1.1")){return match experiment(hex){Ok(s)=>("200 OK","text/plain; charset=utf-8",s),Err(e)=>("400 Bad Request","text/plain; charset=utf-8",e)};}
     match line{
-        "GET /api/training-test HTTP/1.1"=>match training_experiment(){Ok(s)=>("200 OK","text/plain; charset=utf-8",s),Err(e)=>("500 Internal Server Error","text/plain",format!("FAIL: {e:?}"))},
+        "GET /api/training-test HTTP/1.1"=>match training_experiment(None){Ok(s)=>("200 OK","text/plain; charset=utf-8",s),Err(e)=>("500 Internal Server Error","text/plain",format!("FAIL: {e:?}"))},
         "GET / HTTP/1.1"|"GET / HTTP/1.0"=>("200 OK","text/html; charset=utf-8",PAGE.into()),
         "GET /api/status HTTP/1.1"|"GET /api/status HTTP/1.0"=>{
             match DecoderLayout::BILLION.registry(DType::F32,u64::MAX){
@@ -67,6 +76,12 @@ fn serve(mut s:TcpStream)->io::Result<()>{
     s.write_all(body.as_bytes())
 }
 fn main()->io::Result<()>{
+    let args:Vec<_>=std::env::args_os().skip(1).collect();
+    if !args.is_empty(){
+        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [train-save PATH]"));}
+        let report=training_experiment(Some(std::path::Path::new(&args[1]))).map_err(|e|io::Error::other(format!("{e:?}")))?;
+        println!("{report}");return Ok(());
+    }
     let listener=TcpListener::bind("127.0.0.1:8777")?;
     println!("JARVIS LAB http://127.0.0.1:8777");
     for s in listener.incoming(){match s{Ok(s)=>{if let Err(e)=serve(s){eprintln!("request: {e}");}},Err(e)=>eprintln!("accept: {e}")}}
@@ -78,5 +93,17 @@ mod tests{
     #[test]fn status_is_real_registry(){let (s,_,b)=route("GET /api/status HTTP/1.1");assert_eq!(s,"200 OK");assert!(b.contains("1032931328"));assert!(b.contains(r#""trained_weights":false"#));}
     #[test]fn inference_route(){assert_eq!(route("GET /api/generate/6869 HTTP/1.1").0,"200 OK");assert_eq!(route("GET /api/generate/zz HTTP/1.1").0,"400 Bad Request");}
     #[test]fn training_route(){let (s,_,b)=route("GET /api/training-test HTTP/1.1");assert_eq!(s,"200 OK");assert!(b.starts_with("PASS: native training"),"{b}");}
+    #[test]fn checkpoint_roundtrip(){
+        let dir=std::env::temp_dir().join(format!("jarvis-lab-checkpoint-{}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path=dir.join("trained.jrv");
+        let result=training_experiment(Some(&path));
+        let exists=path.is_file();
+        let duplicate=training_experiment(Some(&path));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(exists);
+        assert!(result.unwrap().contains("PASS: checkpoint restored"));
+        assert!(duplicate.is_err());
+    }
     #[test]fn routes(){assert_eq!(route("GET / HTTP/1.1").0,"200 OK");assert_eq!(route("POST / HTTP/1.1").0,"404 Not Found");}
 }
