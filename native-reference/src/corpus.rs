@@ -282,3 +282,68 @@ mod batch_tests{
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+impl DocumentManifest {
+    pub fn from_tsv(line:&str)->io::Result<Self>{
+        let fields:Vec<_>=line.split('\t').collect();
+        if fields.len()!=8 || fields[0]!="JRVPROV1" || fields[2].len()!=64 || !fields[2].bytes().all(|b|b.is_ascii_hexdigit()){
+            return Err(io::Error::other("Invalid manifest format"));
+        }
+        let bytes=fields[1].parse::<u64>().map_err(io::Error::other)?;
+        let mut sha256=[0u8;32];
+        for (i,b) in sha256.iter_mut().enumerate(){*b=u8::from_str_radix(&fields[2][i*2..i*2+2],16).map_err(io::Error::other)?;}
+        let provenance=Provenance{source:fields[3].into(),author:fields[4].into(),license:fields[5].into(),language:fields[6].into(),discipline:fields[7].into()};
+        Self::new("validation",provenance.clone())?;
+        if bytes==0{return Err(io::Error::other("Empty manifest"));}
+        Ok(Self{provenance,bytes,sha256})
+    }
+}
+/// Verify exact stored bytes and a one-to-one mapping between documents and manifests.
+/// Requires exclusive access to the library during the audit.
+pub fn audit_library(corpus:&DiskCorpus,metadata_root:&std::path::Path)->io::Result<u64>{
+    let paths=corpus.paths()?;
+    if paths.len()!=corpus.count{return Err(io::Error::other("Stale corpus index"));}
+    if !std::fs::symlink_metadata(metadata_root)?.is_dir(){return Err(io::Error::other("Invalid metadata directory"));}
+    let mut count=0usize;
+    for entry in std::fs::read_dir(metadata_root)?{
+        let entry=entry?;let name=entry.file_name();
+        let name=name.to_str().ok_or_else(||io::Error::other("Invalid metadata filename"))?;
+        if !entry.file_type()?.is_file() || name.len()!=24 || !name.ends_with(".tsv") || !name[..20].bytes().all(|b|b.is_ascii_digit()){
+            return Err(io::Error::other("Unexpected metadata entry"));
+        }
+        let id=name[..20].parse::<usize>().map_err(io::Error::other)?;
+        if id>=paths.len(){return Err(io::Error::other("Orphan metadata"));}
+        count+=1;
+    }
+    if count!=paths.len(){return Err(io::Error::other("Missing metadata"));}
+    for (i,path) in paths.iter().enumerate(){
+        let mut raw=String::new();
+        std::fs::File::open(path)?.take((corpus.max_document_bytes as u64).saturating_add(1)).read_to_string(&mut raw)?;
+        if raw.len()>corpus.max_document_bytes{return Err(io::Error::other("Document budget exceeded"));}
+        let mut meta=String::new();
+        std::fs::File::open(metadata_root.join(format!("{i:020}.tsv")))?.take(32769).read_to_string(&mut meta)?;
+        if meta.len()>32768{return Err(io::Error::other("Metadata budget exceeded"));}
+        let manifest=DocumentManifest::from_tsv(&meta)?;
+        if !manifest.verify(&raw){return Err(io::Error::other(format!("Integrity mismatch: document {i}")));}
+    }
+    Ok(count as u64)
+}
+#[cfg(test)]
+mod audit_tests{
+    use super::*;
+    #[test] fn detects_corruption_and_orphans(){
+        let root=std::env::temp_dir().join(format!("jarvis-audit-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut c=DiskCorpus::open(&root.join("docs"),1024,10).unwrap();
+        let meta=root.join("meta");
+        let p=Provenance{source:"local:test".into(),author:"Author".into(),license:"CC0-1.0".into(),language:"ru".into(),discipline:"science".into()};
+        import_text(&mut c,&meta,"Наука".as_bytes(),p).unwrap();
+        assert_eq!(audit_library(&c,&meta).unwrap(),1);
+        let orphan=meta.join("00000000000000000001.tsv");
+        std::fs::write(&orphan,"invalid").unwrap();
+        assert!(audit_library(&c,&meta).is_err());
+        std::fs::remove_file(orphan).unwrap();
+        std::fs::write(root.join("docs/00000000000000000000.txt"),"Наука ").unwrap();
+        assert!(audit_library(&c,&meta).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
