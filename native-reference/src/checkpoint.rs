@@ -53,3 +53,52 @@ mod tests{
     #[test]fn rejects_budget_and_registry(){let r=registry();let mut b=vec![];save_initialized(&mut b,&r,8,0,|_|Init::Zero).unwrap();assert!(load(&mut &b[..],&r,4,|_,_,_|Ok(())).is_err());assert!(load(&mut &b[..],&Registry::new(0),8,|_,_,_|Ok(())).is_err());}
     #[test]fn unsupported_format(){let mut r=Registry::new(8);r.register("a",&[2],DType::I8).unwrap();let mut b=vec![];assert!(save_initialized(&mut b,&r,8,0,|_|Init::Zero).is_err());assert!(b.is_empty());}
 }
+
+/// Publish a complete checkpoint by same-directory rename.
+/// The parent directory must be trusted. On Unix, sync directory metadata
+/// after publication; an error at that stage means publication may have occurred.
+pub fn atomic_save(path:&std::path::Path, write:impl FnOnce(&mut std::fs::File)->io::Result<()>)->io::Result<()>{
+    use std::fs::{self,OpenOptions};
+    use std::sync::atomic::{AtomicU64,Ordering};
+    static NEXT:AtomicU64=AtomicU64::new(0);
+    let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    if path.file_name().is_none(){return Err(invalid());}
+    let (temp,mut file)=loop{
+        let id=NEXT.fetch_add(1,Ordering::Relaxed);
+        let temp=parent.join(format!(".jarvis-checkpoint-{}-{}.tmp",std::process::id(),id));
+        match OpenOptions::new().write(true).create_new(true).open(&temp){
+            Ok(f)=>break(temp,f),
+            Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>continue,
+            Err(e)=>return Err(e),
+        }
+    };
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_file(&self.0);}}
+    let guard=Cleanup(temp);
+    let result=write(&mut file).and_then(|_|file.sync_all());
+    drop(file);
+    result?;
+    fs::rename(&guard.0,path)?;
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+pub fn save_initialized_file(path:&std::path::Path,reg:&Registry,budget:u64,seed:u64,policy:impl Fn(&str)->Init)->io::Result<()>{
+    atomic_save(path,|f|save_initialized(f,reg,budget,seed,policy))
+}
+#[cfg(test)]
+mod persistence_tests{
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64,Ordering};
+    struct Dir(std::path::PathBuf);
+    impl Dir{fn new()->Self{
+        static NEXT:AtomicU64=AtomicU64::new(0);
+        loop{let p=std::env::temp_dir().join(format!("jarvis-persist-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+        match fs::create_dir(&p){Ok(())=>return Self(p),Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>continue,Err(e)=>panic!("{}",e)}}
+    }}
+    impl Drop for Dir{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    #[test]fn publish_and_replace(){let d=Dir::new();let p=d.0.join("model");atomic_save(&p,|f|f.write_all(b"old")).unwrap();atomic_save(&p,|f|f.write_all(b"new")).unwrap();assert_eq!(fs::read(&p).unwrap(),b"new");assert_eq!(fs::read_dir(&d.0).unwrap().count(),1);}
+    #[test]fn failed_write_preserves_previous(){let d=Dir::new();let p=d.0.join("model");fs::write(&p,b"old").unwrap();assert!(atomic_save(&p,|f|{f.write_all(b"partial")?;Err(invalid())}).is_err());assert_eq!(fs::read(&p).unwrap(),b"old");assert_eq!(fs::read_dir(&d.0).unwrap().count(),1);}
+    #[test]fn initialized_file_roundtrip(){let d=Dir::new();let p=d.0.join("model");let mut r=Registry::new(64);r.register("a",&[5],DType::F32).unwrap();save_initialized_file(&p,&r,8,42,|_|Init::One).unwrap();let mut n=0;load(&mut fs::File::open(p).unwrap(),&r,8,|_,_,v|{assert!(v.iter().all(|&x|x==1.));n+=v.len();Ok(())}).unwrap();assert_eq!(n,5);}
+}
