@@ -1,5 +1,6 @@
 use crate::{Error,Matrix,storage::{Tensor,Storage},tensor::Shape};
 pub trait Backend {
+    fn attention(&self,q:&Tensor,k:&Tensor,v:&Tensor,heads:usize,causal:bool,query_offset:usize,budget:usize)->Result<Tensor,Error>;
     fn rope(&self,x:&Tensor,heads:usize,offset:usize,budget:usize)->Result<Tensor,Error>;
     fn gelu(&self,x:&Tensor,budget:usize)->Result<Tensor,Error>;
     fn swiglu(&self,gate:&Tensor,value:&Tensor,budget:usize)->Result<Tensor,Error>;
@@ -15,6 +16,62 @@ fn fp32(x:&Tensor)->Result<&[f32],Error>{
     match x.storage(){Storage::F32(v)=>Ok(v),_=>Err(Error::Shape)}
 }
 impl Backend for CpuReference {
+    /// Scaled dot-product multi-head attention of pre-projected FP32 Q, K, V.
+    /// Tensors are [tokens, hidden_width]. In causal mode query_offset is the
+    /// index in the key sequence of the first query (e.g. cached decoding).
+    /// Scratch is one f64 score row, never a [heads, queries, keys] matrix.
+    fn attention(&self,q:&Tensor,k:&Tensor,v:&Tensor,heads:usize,causal:bool,query_offset:usize,budget:usize)->Result<Tensor,Error>{
+        let (qd,kd,vd)=(q.shape().dims(),k.shape().dims(),v.shape().dims());
+        if qd.len()!=2 || kd.len()!=2 || vd!=kd || qd[1]!=kd[1] || heads==0 || qd[1]%heads!=0{
+            return Err(Error::Shape);
+        }
+        let (nq,nk,width)=(qd[0],kd[0],qd[1]);
+        let visible=if causal{
+            query_offset.checked_add(nq).filter(|&n|n<=nk).ok_or(Error::Shape)?
+        }else{
+            if query_offset!=0{return Err(Error::Shape);}
+            nk
+        };
+        let (qv,kv,vv)=(fp32(q)?,fp32(k)?,fp32(v)?);
+        let work=nq.checked_mul(visible).and_then(|n|n.checked_mul(width)).ok_or(Error::Budget)?;
+        if work>64*crate::LIMIT{return Err(Error::Budget);}
+        let bytes=q.shape().bytes(4)?.checked_add(visible.checked_mul(8).ok_or(Error::Budget)?).ok_or(Error::Budget)?;
+        if bytes>budget{return Err(Error::Budget);}
+        let mut out=Vec::new();
+        out.try_reserve_exact(qv.len()).map_err(|_|Error::Budget)?;
+        let mut scores:Vec<f64>=Vec::new();
+        scores.try_reserve_exact(visible).map_err(|_|Error::Budget)?;
+        let head_width=width/heads;
+        let scale=(head_width as f64).sqrt().recip();
+        for i in 0..nq{
+            let count=if causal{query_offset+i+1}else{nk};
+            for h in 0..heads{
+                let base=h*head_width;
+                let query=&qv[i*width+base..i*width+base+head_width];
+                scores.clear();
+                let mut peak=f64::NEG_INFINITY;
+                for j in 0..count{
+                    let key=&kv[j*width+base..j*width+base+head_width];
+                    let dot=query.iter().zip(key).map(|(&a,&b)|a as f64*b as f64).sum::<f64>()*scale;
+                    peak=peak.max(dot);
+                    scores.push(dot);
+                }
+                let mut denom=0.0;
+                for score in &mut scores{
+                    *score=(*score-peak).exp();
+                    denom+=*score;
+                }
+                for d in 0..head_width{
+                    let mut sum=0.0;
+                    for (j,&weight) in scores.iter().enumerate(){
+                        sum+=(weight/denom)*vv[j*width+base+d] as f64;
+                    }
+                    out.push(sum as f32);
+                }
+            }
+        }
+        Tensor::from_f32(q.shape().clone(),out,budget)
+    }
     /// Rotate adjacent pairs independently in each head of [sequence, width].
     /// The absolute position is offset + row, with the standard base 10,000.
     fn rope(&self,x:&Tensor,heads:usize,offset:usize,budget:usize)->Result<Tensor,Error>{
@@ -125,6 +182,70 @@ impl Backend for CpuReference {
 }
 #[cfg(test)]
 mod tests{
+    #[test] fn attention_scaled_dot_product(){
+        let q=t(&[1,2],vec![2_f32.sqrt(),0.]);
+        let k=t(&[2,2],vec![1.,0.,0.,1.]);
+        let v=t(&[2,2],vec![10.,0.,0.,10.]);
+        let y=CpuReference.attention(&q,&k,&v,1,false,0,24).unwrap();
+        let p=1_f32.exp()/(1.+1_f32.exp());
+        close(fp32(&y).unwrap()[0],10.*p);
+        close(fp32(&y).unwrap()[1],10.*(1.-p));
+    }
+    #[test] fn attention_independent_heads(){
+        let q=t(&[1,2],vec![1.,-1.]);
+        let k=t(&[2,2],vec![1.,1.,-1.,-1.]);
+        let v=t(&[2,2],vec![1.,10.,0.,0.]);
+        let y=CpuReference.attention(&q,&k,&v,2,false,0,24).unwrap();
+        let p=1./(1.+(-2_f32).exp());
+        close(fp32(&y).unwrap()[0],p);
+        close(fp32(&y).unwrap()[1],10.*(1.-p));
+    }
+    #[test] fn attention_causal_no_future(){
+        let q=t(&[3,1],vec![0.;3]);
+        let k=t(&[3,1],vec![0.;3]);
+        let v=t(&[3,1],vec![2.,4.,100.]);
+        let y=CpuReference.attention(&q,&k,&v,1,true,0,36).unwrap();
+        assert_eq!(fp32(&y).unwrap()[..2],[2.,3.]);
+        close(fp32(&y).unwrap()[2],106./3.);
+        let changed=t(&[3,1],vec![2.,4.,-100.]);
+        let z=CpuReference.attention(&q,&k,&changed,1,true,0,36).unwrap();
+        assert_eq!(fp32(&z).unwrap()[..2],fp32(&y).unwrap()[..2]);
+    }
+    #[test] fn attention_cached_query_matches_full(){
+        let q=t(&[3,2],vec![1.,2.,2.,-1.,-1.,3.]);
+        let k=t(&[3,2],vec![1.,0.,0.,1.,-1.,2.]);
+        let v=t(&[3,2],vec![1.,4.,2.,8.,3.,16.]);
+        let full=CpuReference.attention(&q,&k,&v,1,true,0,48).unwrap();
+        let last=t(&[1,2],vec![-1.,3.]);
+        let cached=CpuReference.attention(&last,&k,&v,1,true,2,32).unwrap();
+        assert_eq!(&fp32(&full).unwrap()[4..],fp32(&cached).unwrap());
+    }
+    #[test] fn attention_extreme_logits(){
+        let q=t(&[1,1],vec![f32::MAX]);
+        let k=t(&[2,1],vec![f32::MAX,-f32::MAX]);
+        let v=t(&[2,1],vec![3.,7.]);
+        let y=CpuReference.attention(&q,&k,&v,1,false,0,20).unwrap();
+        assert_eq!(fp32(&y).unwrap(),&[3.]);
+        let both=t(&[2,1],vec![f32::MAX;2]);
+        let y=CpuReference.attention(&q,&both,&v,1,false,0,20).unwrap();
+        assert_eq!(fp32(&y).unwrap(),&[5.]);
+    }
+    #[test] fn attention_validation_and_budget(){
+        let a=t(&[2,2],vec![1.;4]);
+        let b=t(&[1,2],vec![1.;2]);
+        let c=t(&[2,1],vec![1.;2]);
+        let scalar=t(&[],vec![1.]);
+        let q=Tensor::zeros(Shape::new(&[2,2]).unwrap(),crate::storage::DType::F16,8).unwrap();
+        for (x,y,z,h,causal,offset) in [(&a,&a,&a,0,false,0),(&a,&a,&a,3,false,0),(&a,&a,&b,1,false,0),(&a,&c,&c,1,false,0),(&scalar,&a,&a,1,false,0),(&a,&b,&b,1,true,0),(&a,&a,&a,1,true,usize::MAX),(&a,&a,&a,1,false,1),(&q,&a,&a,1,false,0),(&a,&q,&a,1,false,0),(&a,&a,&q,1,false,0)]{
+            assert!(matches!(CpuReference.attention(x,y,z,h,causal,offset,64),Err(Error::Shape)));
+        }
+        assert!(matches!(CpuReference.attention(&a,&a,&a,1,false,0,31),Err(Error::Budget)));
+        assert!(CpuReference.attention(&a,&a,&a,1,false,0,32).is_ok());
+    }
+    #[test] fn attention_work_guard(){
+        let a=Tensor::zeros(Shape::new(&[4097,4]).unwrap(),crate::storage::DType::F32,100_000).unwrap();
+        assert!(matches!(CpuReference.attention(&a,&a,&a,1,false,0,1_000_000),Err(Error::Budget)));
+    }
     fn close(a:f32,b:f32){assert!((a-b).abs()<2e-6,"{a} != {b}");}
     #[test] fn rope_identity_and_offset(){
         let a=t(&[1,2],vec![1.,0.]);
