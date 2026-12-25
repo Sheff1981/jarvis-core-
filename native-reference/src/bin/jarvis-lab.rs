@@ -75,32 +75,61 @@ fn trained_generate(path:&std::path::Path,prompt:&str)->io::Result<String>{
         &AtomicBool::new(false))).map_err(err)?;
     Ok(format!("PASS: checkpoint inference\nTraining steps: {}\nTokens: {:?}\nText (lossy): {:?}",trainer.steps(),result.generation.generated(),String::from_utf8_lossy(&result.bytes)))
 }
+// Byte-level tokenizer (no merges): validate UTF-8 incrementally and preserve
+// next-token targets across bounded training windows.
+fn stream_corpus(mut reader:impl Read,mut emit:impl FnMut(&[usize],&[Option<usize>])->io::Result<()>)->io::Result<u64>{
+    let mut buf=[0u8;8192];
+    let mut pending=Vec::with_capacity(4);
+    let mut ids=vec![256usize];
+    let mut total=0u64;
+    let mut push=|id:usize|->io::Result<()>{
+        ids.push(id);
+        if ids.len()==17{
+            let targets=ids[1..].iter().copied().map(Some).collect::<Vec<_>>();
+            emit(&ids[..16],&targets)?;
+            ids.clear();ids.push(id);
+        }
+        Ok(())
+    };
+    loop{
+        let n=reader.read(&mut buf)?;
+        if n==0{break;}
+        total=total.checked_add(n as u64).ok_or_else(||io::Error::other("Corpus size overflow"))?;
+        for &byte in &buf[..n]{
+            pending.push(byte);
+            match std::str::from_utf8(&pending){
+                Ok(_)=>{for &v in &pending{push(v as usize)?;}pending.clear();}
+                Err(e) if e.error_len().is_none() && pending.len()<4=>{},
+                Err(_)=>return Err(io::Error::other("Invalid UTF-8 corpus")),
+            }
+        }
+    }
+    if total==0 || !pending.is_empty(){return Err(io::Error::other("Empty or incomplete UTF-8 corpus"));}
+    push(257)?;
+    drop(push);
+    if ids.len()>1{
+        let targets=ids[1..].iter().copied().map(Some).collect::<Vec<_>>();
+        emit(&ids[..ids.len()-1],&targets)?;
+    }
+    Ok(total)
+}
 fn train_text(input:&std::path::Path,corpus:&std::path::Path,output:&std::path::Path)->io::Result<String>{
     use jarvis_native_reference::training::FullModelTrainer;
     const B:usize=8*1024*1024;
     let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
-    let mut bytes=Vec::new();
-    std::fs::File::open(corpus)?.take(4097).read_to_end(&mut bytes)?;
-    if bytes.is_empty() || bytes.len()>4096{return Err(io::Error::other("Corpus must contain 1..4096 bytes"));}
-    let text=std::str::from_utf8(&bytes).map_err(io::Error::other)?;
-    let tok=ByteBpe::new(&[]).map_err(err)?;
-    let mut ids=vec![256];
-    ids.extend(tok.encode(text,4096).map_err(err)?);
-    ids.push(257);
     let mut trainer=FullModelTrainer::load_checkpoint(input,B,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
     let start=trainer.steps();
     let mut loss=0.0f64;
-    let mut count=0usize;
-    for offset in (0..ids.len()-1).step_by(16){
-        let end=(offset+16).min(ids.len()-1);
-        let targets=ids[offset+1..=end].iter().copied().map(Some).collect::<Vec<_>>();
-        loss+=trainer.step(&ids[offset..end],&targets,B).map_err(err)?.metrics.loss as f64;
+    let mut count=0u64;
+    let bytes=stream_corpus(std::fs::File::open(corpus)?,|ids,targets|{
+        loss+=trainer.step(ids,targets,B).map_err(err)?.metrics.loss as f64;
         count+=1;
-    }
+        Ok(())
+    })?;
     trainer.save_checkpoint(output,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
     let restored=FullModelTrainer::load_checkpoint(output,B,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
     if restored.steps()!=trainer.steps(){return Err(io::Error::other("Checkpoint step mismatch"));}
-    Ok(format!("PASS: text training; bytes={}; steps {} -> {}; mean window loss={:.6}",bytes.len(),start,restored.steps(),loss/count as f64))
+    Ok(format!("PASS: text training; bytes={}; steps {} -> {}; mean window loss={:.6}",bytes,start,restored.steps(),loss/count as f64))
 }
 fn route(line:&str)->(&'static str,&'static str,String){
     if let Some(hex)=line.strip_prefix("GET /api/generate/").and_then(|s|s.strip_suffix(" HTTP/1.1")){return match experiment(hex){Ok(s)=>("200 OK","text/plain; charset=utf-8",s),Err(e)=>("400 Bad Request","text/plain; charset=utf-8",e)};}
@@ -186,4 +215,24 @@ mod tests{
         assert!(duplicate.is_err());
     }
     #[test]fn routes(){assert_eq!(route("GET / HTTP/1.1").0,"200 OK");assert_eq!(route("POST / HTTP/1.1").0,"404 Not Found");}
+}
+
+#[cfg(test)]
+mod streaming_tests{
+    use super::*;
+    #[test]fn large_unicode_and_boundaries(){
+        let text="я".repeat(5000);
+        let mut actual=Vec::new();
+        let mut last=256;
+        let n=stream_corpus(text.as_bytes(),|ids,targets|{
+            assert_eq!(ids[0],last);assert!(ids.len()<=16);
+            for (i,t) in targets.iter().enumerate(){let v=t.unwrap();if i+1<ids.len(){assert_eq!(v,ids[i+1]);}actual.push(v);last=v;}
+            Ok(())
+        }).unwrap();
+        let mut expected=text.bytes().map(usize::from).collect::<Vec<_>>();expected.push(257);
+        assert_eq!(actual,expected);assert_eq!(n,10000);
+    }
+    #[test]fn invalid_utf8(){
+        for bytes in [&[][..],&[0xff][..],&[0xd0][..]]{assert!(stream_corpus(bytes,|_,_|Ok(())).is_err());}
+    }
 }
