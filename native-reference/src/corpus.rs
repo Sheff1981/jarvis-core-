@@ -53,14 +53,20 @@ mod tests{
 
 
 /// Single-writer persistent corpus. Numbered immutable UTF-8 documents are the
-/// durable index; duplicate detection scans one bounded document at a time.
-pub struct DiskCorpus { root:std::path::PathBuf, max_document_bytes:usize, max_documents:usize }
+/// durable index; a rebuilt in-memory fingerprint index narrows duplicate checks.
+pub struct DiskCorpus { root:std::path::PathBuf, max_document_bytes:usize, max_documents:usize, fingerprints:std::collections::BTreeMap<u64,Vec<usize>>, count:usize }
 impl DiskCorpus {
     pub fn open(root:&std::path::Path,max_document_bytes:usize,max_documents:usize)->io::Result<Self>{
         if max_document_bytes==0 || max_documents==0{return Err(io::Error::other("Invalid corpus limits"));}
         std::fs::create_dir_all(root)?;
         if !std::fs::symlink_metadata(root)?.is_dir(){return Err(io::Error::other("Invalid corpus directory"));}
-        Ok(Self{root:root.to_path_buf(),max_document_bytes,max_documents})
+        let mut corpus=Self{root:root.to_path_buf(),max_document_bytes,max_documents,fingerprints:std::collections::BTreeMap::new(),count:0};
+        for (i,p) in corpus.paths()?.iter().enumerate(){
+            let text=corpus.read_document(p)?;
+            corpus.fingerprints.entry(Self::fingerprint(&text)).or_default().push(i);
+            corpus.count+=1;
+        }
+        Ok(corpus)
     }
     fn paths(&self)->io::Result<Vec<std::path::PathBuf>>{
         let mut paths=Vec::new();
@@ -80,7 +86,17 @@ impl DiskCorpus {
         }
         Ok(paths)
     }
-    pub fn len(&self)->io::Result<usize>{Ok(self.paths()?.len())}
+    fn fingerprint(text:&str)->u64{
+        let key=text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        key.bytes().fold(0xcbf29ce484222325u64,|h,b|(h^u64::from(b)).wrapping_mul(0x100000001b3))
+    }
+    fn read_document(&self,p:&std::path::Path)->io::Result<String>{
+        let mut normalizer=CorpusIndex::new(usize::MAX,1);
+        match normalizer.ingest(std::fs::File::open(p)?,self.max_document_bytes)?{
+            Admission::Accepted(s)=>Ok(s),_=>Err(io::Error::other("Invalid stored document"))
+        }
+    }
+    pub fn len(&self)->io::Result<usize>{Ok(self.count)}
     pub fn is_empty(&self)->io::Result<bool>{Ok(self.len()?==0)}
     pub fn ingest(&mut self,reader:impl Read)->io::Result<Admission>{
         use std::io::Write;
@@ -89,20 +105,21 @@ impl DiskCorpus {
             Admission::Accepted(s)=>s,other=>return Ok(other)
         };
         let key=clean.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-        let paths=self.paths()?;
-        for p in &paths{
-            let mut existing=CorpusIndex::new(usize::MAX,1);
-            let text=match existing.ingest(std::fs::File::open(p)?,self.max_document_bytes)?{
-                Admission::Accepted(s)=>s,_=>return Err(io::Error::other("Invalid stored document"))
-            };
-            if text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()==key{return Ok(Admission::Duplicate);}
+        let hash=Self::fingerprint(&clean);
+        if let Some(candidates)=self.fingerprints.get(&hash){
+            for i in candidates{
+                let text=self.read_document(&self.root.join(format!("{i:020}.txt")))?;
+                if text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()==key{return Ok(Admission::Duplicate);}
+            }
         }
-        if paths.len()>=self.max_documents{return Err(io::Error::other("Document count exceeded"));}
-        let path=self.root.join(format!("{:020}.txt",paths.len()));
+        if self.count>=self.max_documents{return Err(io::Error::other("Document count exceeded"));}
+        let path=self.root.join(format!("{:020}.txt",self.count));
         let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
         let result=file.write_all(clean.as_bytes()).and_then(|_|file.sync_all());
         drop(file);
         if let Err(e)=result{let _=std::fs::remove_file(&path);return Err(e);}
+        self.fingerprints.entry(hash).or_default().push(self.count);
+        self.count+=1;
         Ok(Admission::Accepted(clean))
     }
     pub fn visit(&self,mut emit:impl FnMut(&str)->io::Result<()>)->io::Result<()>{
