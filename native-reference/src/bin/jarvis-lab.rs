@@ -46,6 +46,23 @@ fn training_experiment(path:Option<&std::path::Path>)->Result<String,jarvis_nati
     }
     Ok(format!("{}: native training\nParameters: {}\nSteps: {}\nLoss before: {:.6}\nLoss after: {:.6}\n{persistence}",if after<before{"PASS"}else{"FAIL"},trainer.parameter_count(),trainer.steps(),before,after))
 }
+fn resume_training(input:&std::path::Path,output:&std::path::Path)->io::Result<String>{
+    use jarvis_native_reference::training::FullModelTrainer;
+    const B:usize=8*1024*1024;
+    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    let mut trainer=FullModelTrainer::load_checkpoint(input,B,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    let ids=[256,65,66,65];let targets=[Some(65),Some(66),Some(65),Some(257)];
+    let start=trainer.steps();
+    let before=trainer.evaluate(&ids,&targets,B).map_err(err)?.loss;
+    for _ in 0..12{trainer.step(&ids,&targets,B).map_err(err)?;}
+    let after=trainer.evaluate(&ids,&targets,B).map_err(err)?.loss;
+    trainer.save_checkpoint(output,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    let restored=FullModelTrainer::load_checkpoint(output,B,B).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    if restored.steps()!=trainer.steps() || restored.evaluate(&ids,&targets,B).map_err(err)?.loss.to_bits()!=after.to_bits(){
+        return Err(io::Error::other("Checkpoint verification failed"));
+    }
+    Ok(format!("PASS: resumed checkpoint; steps {} -> {}; loss {:.6} -> {:.6}",start,restored.steps(),before,after))
+}
 fn route(line:&str)->(&'static str,&'static str,String){
     if let Some(hex)=line.strip_prefix("GET /api/generate/").and_then(|s|s.strip_suffix(" HTTP/1.1")){return match experiment(hex){Ok(s)=>("200 OK","text/plain; charset=utf-8",s),Err(e)=>("400 Bad Request","text/plain; charset=utf-8",e)};}
     match line{
@@ -78,7 +95,8 @@ fn serve(mut s:TcpStream)->io::Result<()>{
 fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     if !args.is_empty(){
-        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [train-save PATH]"));}
+        if args.len()==3 && args[0]=="train-resume"{println!("{}",resume_training(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?);return Ok(()); }
+        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [train-save PATH | train-resume INPUT OUTPUT]"));}
         let report=training_experiment(Some(std::path::Path::new(&args[1]))).map_err(|e|io::Error::other(format!("{e:?}")))?;
         println!("{report}");return Ok(());
     }
@@ -99,6 +117,12 @@ mod tests{
         let path=dir.join("trained.jrv");
         let result=training_experiment(Some(&path));
         let exists=path.is_file();
+        let original=std::fs::read(&path).unwrap();
+        let next=dir.join("resumed.jrv");
+        let resumed=resume_training(&path,&next).unwrap();
+        assert!(resumed.contains("steps 12 -> 24"));
+        assert_eq!(std::fs::read(&path).unwrap(),original);
+        assert!(resume_training(&path,&next).is_err());
         let duplicate=training_experiment(Some(&path));
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(exists);
