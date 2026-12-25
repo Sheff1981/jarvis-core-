@@ -4,9 +4,18 @@ on:
   push:
   pull_request:
 
+# JARVIS uses Russian text; do not let the runner ANSI code page corrupt logs.
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
 jobs:
   test:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -14,3 +23,5 @@ jobs:
           python-version: '3.11'
       - name: Run unit tests
         run: python -m unittest discover -v
+      - name: Rehearse pinned release delivery
+        run: python -m jarvis.release_delivery --repo . --revision ${{ github.sha }}

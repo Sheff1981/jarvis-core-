@@ -1,0 +1,242 @@
+//! Reference autoregressive decoding with deterministic seeded sampling.
+//! Full prefix is recomputed each step; cancellation is checked between steps.
+use crate::{backend::Backend, language::LanguageModel, storage::Storage,
+    tokenizer::{ByteBpe,BOS,EOS,SYSTEM,USER,ASSISTANT,TOOL,PAD}, Error};
+use std::{mem::size_of, sync::atomic::{AtomicBool,Ordering}};
+
+#[derive(Clone,Copy,Debug)]
+pub struct Sampling {
+    pub temperature:f32,
+    pub top_k:usize, // 0 = all allowed tokens
+    pub top_p:f64,   // (0, 1]
+    pub seed:u64,
+}
+
+#[derive(Clone,Copy,Debug)]
+pub struct GenerationConfig<'a>{
+    pub sampling:Sampling,
+    pub max_new_tokens:usize,
+    pub eos:Option<usize>,
+    pub forbidden:&'a [usize],
+    pub budget:usize,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum StopReason{Eos,TokenLimit,ContextLimit,Cancelled}
+
+#[derive(Debug)]
+pub struct Generation {
+    pub tokens:Vec<usize>,
+    pub prompt_len:usize,
+    pub stop:StopReason,
+}
+impl Generation{
+    pub fn generated(&self)->&[usize]{&self.tokens[self.prompt_len..]}
+}
+
+struct Rng(u64);
+impl Rng{
+    // SplitMix64; deterministic, not cryptographic.
+    fn unit(&mut self)->f64{
+        self.0=self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut x=self.0;
+        x=(x^(x>>30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        x=(x^(x>>27)).wrapping_mul(0x94d049bb133111eb);
+        ((x^(x>>31))>>11) as f64*(1.0/9007199254740992.0)
+    }
+}
+fn validate_sampling(s:Sampling)->Result<(),Error>{
+    if !s.temperature.is_finite() || s.temperature<0.0 ||
+        !s.top_p.is_finite() || s.top_p<=0.0 || s.top_p>1.0 {return Err(Error::Shape);}
+    Ok(())
+}
+
+fn choose(scores:&[f32],s:Sampling,forbidden:&[usize],rng:&mut Rng,budget:usize)->Result<usize,Error>{
+    validate_sampling(s)?;
+    if scores.iter().any(|v|!v.is_finite()){return Err(Error::NonFinite);}
+    let allowed=scores.iter().enumerate().filter(|(i,_)|!forbidden.contains(i));
+    if s.temperature==0.0{
+        let mut best:Option<(usize,f32)>=None;
+        for (i,&v) in allowed {
+            if best.map_or(true,|(_,b)|v>b){best=Some((i,v));}
+        }
+        return best.map(|(i,_)|i).ok_or(Error::Shape);
+    }
+    let count=allowed.clone().count();
+    if count==0{return Err(Error::Shape);}
+    if count.checked_mul(size_of::<(usize,f64)>()).ok_or(Error::Budget)?>budget{return Err(Error::Budget);}
+    let mut ranked:Vec<(usize,f64)>=Vec::new();
+    ranked.try_reserve_exact(count).map_err(|_|Error::Budget)?;
+    ranked.extend(allowed.map(|(i,&v)|(i,v as f64)));
+    ranked.sort_unstable_by(|a,b|b.1.total_cmp(&a.1).then_with(||a.0.cmp(&b.0)));
+    if s.top_k>0{ranked.truncate(s.top_k);}
+    let peak=ranked[0].1;
+    let mut total=0.0;
+    for (_,v) in &mut ranked{*v=((*v-peak)/s.temperature as f64).exp();total+=*v;}
+    let cutoff=total*s.top_p;
+    let mut mass=0.0;
+    let mut keep=0;
+    for &(_,w) in &ranked{
+        mass+=w;keep+=1;
+        if mass>=cutoff{break;}
+    }
+    let target=rng.unit()*mass;
+    let mut cum=0.0;
+    for &(id,w) in &ranked[..keep]{
+        cum+=w;
+        if target<cum{return Ok(id);}
+    }
+    Ok(ranked[keep-1].0)
+}
+
+/// Budget includes the returned token buffer, model activations and sampling scratch.
+/// Caller-owned prompt, weights and forbidden slice are excluded.
+pub fn generate(
+    model:&LanguageModel<'_>,backend:&dyn Backend,prompt:&[usize],config:GenerationConfig<'_>,
+    cancelled:&AtomicBool,
+)->Result<Generation,Error>{
+    validate_sampling(config.sampling)?;
+    let vocab=model.vocab_size();
+    if prompt.is_empty() || prompt.len()>model.max_context() || prompt.iter().any(|&i|i>=vocab)
+        || config.forbidden.iter().any(|&i|i>=vocab)
+        || config.eos.is_some_and(|id|id>=vocab || config.forbidden.contains(&id))
+        || (0..vocab).all(|id|config.forbidden.contains(&id)){
+        return Err(Error::Shape);
+    }
+    let capacity=prompt.len()+config.max_new_tokens.min(model.max_context()-prompt.len());
+    let bytes=capacity.checked_mul(size_of::<usize>()).ok_or(Error::Budget)?;
+    if bytes>config.budget{return Err(Error::Budget);}
+    let mut tokens=Vec::new();
+    tokens.try_reserve_exact(capacity).map_err(|_|Error::Budget)?;
+    let work=config.budget.checked_sub(tokens.capacity().checked_mul(size_of::<usize>()).ok_or(Error::Budget)?).ok_or(Error::Budget)?;
+    tokens.extend_from_slice(prompt);
+    let mut rng=Rng(config.sampling.seed);
+    let stop=loop{
+        if cancelled.load(Ordering::Relaxed){break StopReason::Cancelled;}
+        if tokens.len()-prompt.len()>=config.max_new_tokens{break StopReason::TokenLimit;}
+        if tokens.len()>=model.max_context(){break StopReason::ContextLimit;}
+        let logits=model.next_logits(backend,&tokens,work)?;
+        if cancelled.load(Ordering::Relaxed){break StopReason::Cancelled;}
+        let scores=match logits.storage(){Storage::F32(v)=>v,_=>return Err(Error::Shape)};
+        if scores.len()!=vocab || logits.shape().dims()!=[1,vocab]{return Err(Error::Shape);}
+        let left=work.checked_sub(logits.shape().bytes(4)?).ok_or(Error::Budget)?;
+        let id=choose(scores,config.sampling,config.forbidden,&mut rng,left)?;
+        tokens.push(id);
+        if config.eos==Some(id){break StopReason::Eos;}
+    };
+    Ok(Generation{tokens,prompt_len:prompt.len(),stop})
+}
+
+#[derive(Clone,Copy,Debug)]
+pub struct TextConfig{
+    pub sampling:Sampling,
+    pub max_new_tokens:usize,
+    pub budget:usize,
+    pub max_output_bytes:usize,
+}
+
+#[derive(Debug)]
+pub struct GeneratedText{
+    pub generation:Generation,
+    pub bytes:Vec<u8>,
+}
+impl GeneratedText{
+    /// Partial UTF-8 is possible if decoding stops mid-character.
+    pub fn text(&self)->Result<&str,Error>{std::str::from_utf8(&self.bytes).map_err(|_|Error::Shape)}
+}
+
+/// Text path: add BOS, prohibit role markers in generated text, stop on EOS.
+/// Returns raw bytes to preserve incomplete Unicode at a token/context limit.
+pub fn generate_text(
+    model:&LanguageModel<'_>,backend:&dyn Backend,tokenizer:&ByteBpe,prompt:&str,
+    config:TextConfig,cancelled:&AtomicBool,
+)->Result<GeneratedText,Error>{
+    if model.vocab_size()!=tokenizer.vocab_size(){return Err(Error::Shape);}
+    let mut ids=tokenizer.encode(prompt,model.max_context()-1)?;
+    ids.try_reserve_exact(1).map_err(|_|Error::Budget)?;
+    ids.insert(0,BOS);
+    let prompt_bytes=ids.capacity().checked_mul(size_of::<usize>()).ok_or(Error::Budget)?;
+    let budget=config.budget.checked_sub(prompt_bytes).ok_or(Error::Budget)?;
+    let generation=generate(model,backend,&ids,GenerationConfig{
+        sampling:config.sampling,max_new_tokens:config.max_new_tokens,
+        eos:Some(EOS),forbidden:&[BOS,SYSTEM,USER,ASSISTANT,TOOL,PAD],budget,
+    },cancelled)?;
+    drop(ids);
+    let output=generation.generated();
+    let output=if output.last()==Some(&EOS){&output[..output.len()-1]}else{output};
+    let remaining=config.budget.checked_sub(generation.tokens.capacity().checked_mul(size_of::<usize>()).ok_or(Error::Budget)?).ok_or(Error::Budget)?;
+    let bytes=tokenizer.decode_bytes(output,config.max_output_bytes.min(remaining))?;
+    Ok(GeneratedText{generation,bytes})
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::{backend::CpuReference,language::ModelConfig,storage::Tensor,tensor::Shape,transformer::{BlockConfig,BlockWeights}};
+    fn t(d:&[usize],v:Vec<f32>)->Tensor{Tensor::from_f32(Shape::new(d).unwrap(),v,1<<20).unwrap()}
+    fn greedy()->Sampling{Sampling{temperature:0.,top_k:0,top_p:1.,seed:42}}
+    fn cfg()->GenerationConfig<'static>{GenerationConfig{sampling:greedy(),max_new_tokens:8,eos:Some(2),forbidden:&[],budget:4096}}
+    fn layer<'a>(s:&'a Tensor,z:&'a Tensor)->BlockWeights<'a>{
+        BlockWeights{attention_norm:s,q:z,k:z,v:z,o:z,ffn_norm:s,gate:z,up:z,down:z}
+    }
+    fn model_cfg(max_context:usize)->ModelConfig{
+        ModelConfig{block:BlockConfig{heads:1,epsilon:1e-5},max_context}
+    }
+    #[test] fn greedy_sampling_ties_and_forbidden(){
+        let mut rng=Rng(42);
+        assert_eq!(choose(&[5.,5.,4.],greedy(),&[],&mut rng,0).unwrap(),0);
+        assert_eq!(choose(&[5.,5.,4.],greedy(),&[0],&mut rng,0).unwrap(),1);
+        assert!(matches!(choose(&[1.],greedy(),&[0],&mut rng,0),Err(Error::Shape)));
+        assert!(matches!(choose(&[f32::NAN],greedy(),&[],&mut rng,0),Err(Error::NonFinite)));
+    }
+    #[test] fn seeded_top_k_and_top_p(){
+        let s=Sampling{temperature:1.,top_k:2,top_p:1.,seed:7};
+        let (mut a,mut b)=(Rng(s.seed),Rng(s.seed));
+        let mut seen=[false;2];
+        for _ in 0..64{
+            let x=choose(&[0.,0.,-50.],s,&[],&mut a,1024).unwrap();
+            assert_eq!(x,choose(&[0.,0.,-50.],s,&[],&mut b,1024).unwrap());
+            assert!(x<2);seen[x]=true;
+        }
+        assert_eq!(seen,[true,true]);
+        assert_eq!(choose(&[10.,0.,-1.],Sampling{top_p:0.1,..s},&[],&mut a,1024).unwrap(),0);
+        assert_eq!(choose(&[f32::MAX,-f32::MAX],s,&[],&mut a,1024).unwrap(),0);
+        assert!(matches!(choose(&[1.,2.],s,&[],&mut a,0),Err(Error::Budget)));
+    }
+    #[test] fn real_model_decode_eos_and_cancellation(){
+        let e=t(&[3,2],vec![1.,0.,0.,1.,0.,0.]);let h=t(&[2,3],vec![0.,2.,0.,0.,0.,2.]);
+        let s=t(&[2],vec![1.,1.]);let z=t(&[2,2],vec![0.;4]);let layers=[layer(&s,&z)];
+        let m=LanguageModel::new(model_cfg(8),&e,&layers,&s,&h).unwrap();
+        let cancel=AtomicBool::new(false);
+        let g=generate(&m,&CpuReference,&[0],cfg(),&cancel).unwrap();
+        assert_eq!(g.generated(),&[1,2]);assert_eq!(g.stop,StopReason::Eos);
+        let g=generate(&m,&CpuReference,&[0],GenerationConfig{max_new_tokens:1,..cfg()},&cancel).unwrap();
+        assert_eq!(g.generated(),&[1]);assert_eq!(g.stop,StopReason::TokenLimit);
+        cancel.store(true,Ordering::Relaxed);
+        let g=generate(&m,&CpuReference,&[0],cfg(),&cancel).unwrap();
+        assert!(g.generated().is_empty());assert_eq!(g.stop,StopReason::Cancelled);
+    }
+    #[test] fn context_budget_and_config(){
+        let e=t(&[3,2],vec![1.,0.,0.,1.,0.,0.]);let h=t(&[2,3],vec![0.,2.,0.,0.,0.,2.]);
+        let s=t(&[2],vec![1.,1.]);let z=t(&[2,2],vec![0.;4]);let layers=[layer(&s,&z)];
+        let m=LanguageModel::new(model_cfg(2),&e,&layers,&s,&h).unwrap();let c=AtomicBool::new(false);
+        let g=generate(&m,&CpuReference,&[0],cfg(),&c).unwrap();
+        assert_eq!(g.generated(),&[1]);assert_eq!(g.stop,StopReason::ContextLimit);
+        assert!(matches!(generate(&m,&CpuReference,&[0],GenerationConfig{budget:0,..cfg()},&c),Err(Error::Budget)));
+        assert!(matches!(generate(&m,&CpuReference,&[0],GenerationConfig{forbidden:&[2],..cfg()},&c),Err(Error::Shape)));
+        assert!(matches!(generate(&m,&CpuReference,&[3],cfg(),&c),Err(Error::Shape)));
+        assert!(matches!(generate(&m,&CpuReference,&[0],GenerationConfig{sampling:Sampling{top_p:0.,..greedy()},..cfg()},&c),Err(Error::Shape)));
+    }
+    #[test] fn text_end_to_end(){
+        let tok=ByteBpe::new(&[]).unwrap();let n=tok.vocab_size();
+        let mut e=vec![0.;n*2];e[BOS*2]=1.;e[b'A' as usize*2+1]=1.;
+        let mut h=vec![0.;2*n];h[b'A' as usize]=2.;h[n+EOS]=2.;h[SYSTEM]=10.;
+        let e=t(&[n,2],e);let h=t(&[2,n],h);
+        let s=t(&[2],vec![1.,1.]);let z=t(&[2,2],vec![0.;4]);let layers=[layer(&s,&z)];
+        let m=LanguageModel::new(model_cfg(8),&e,&layers,&s,&h).unwrap();
+        let g=generate_text(&m,&CpuReference,&tok,"",TextConfig{sampling:greedy(),max_new_tokens:5,budget:65536,max_output_bytes:16},&AtomicBool::new(false)).unwrap();
+        assert_eq!(g.generation.generated(),&[b'A' as usize,EOS]);
+        assert_eq!(g.generation.stop,StopReason::Eos);
+        assert_eq!(g.text().unwrap(),"A");
+    }
+}

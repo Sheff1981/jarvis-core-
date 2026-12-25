@@ -5,3 +5,19 @@ jarvis.db
 *.db-journal
 .env
 *.log
+
+# Private SQLite databases and snapshots
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Private training exports: keep datasets outside the checkout
+*.jsonl
+.jarvis-data/
+datasets/

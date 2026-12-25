@@ -1,0 +1,22 @@
+name: Science corpus validation
+on:
+  push:
+    branches: [main, feature/science-unified-n3]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  corpus-tests:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python tools/science_corpus_gate.py -v
+      - run: python tools/science_corpus_adapter.py -v
