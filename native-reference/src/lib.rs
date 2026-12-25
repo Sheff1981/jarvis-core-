@@ -11,6 +11,7 @@ pub mod backend;
 pub mod transformer;
 pub mod language;
 pub mod tokenizer;
+pub mod corpus;
 pub mod generation;
 pub mod memory;
 pub mod training;
