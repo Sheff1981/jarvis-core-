@@ -898,6 +898,20 @@ mod tests{
     }
 
 
+
+    #[test] fn scheduled_batch_resume_and_rollback(){
+        let mut a=FullModelTrainer::new(full_cfg(),parameters(),config(),FULL_BUDGET).unwrap();
+        let s=LearningRateSchedule{peak:0.01,minimum:0.001,warmup_steps:2,total_steps:6};
+        let batch=[crate::corpus::TrainingWindow{inputs:vec![0,1],targets:vec![Some(1),Some(2)]}];
+        a.step_batch_scheduled(&batch,s,FULL_BUDGET).unwrap();
+        let saved=a.checkpoint_bytes(FULL_BUDGET).unwrap();
+        let mut b=FullModelTrainer::from_checkpoint(&saved,FULL_BUDGET).unwrap();
+        assert!(b.step_batch_scheduled(&batch,s,1).is_err());
+        assert_eq!(b.checkpoint_bytes(FULL_BUDGET).unwrap(),saved);
+        a.step_batch_scheduled(&batch,s,FULL_BUDGET).unwrap();
+        b.step_batch_scheduled(&batch,s,FULL_BUDGET).unwrap();
+        assert_eq!(a.checkpoint_bytes(FULL_BUDGET).unwrap(),b.checkpoint_bytes(FULL_BUDGET).unwrap());
+    }
     #[test] fn batch_single_matches_step_and_rollback(){
         use crate::corpus::TrainingWindow;
         let mut a=FullModelTrainer::new(full_cfg(),parameters(),config(),FULL_BUDGET).unwrap();
@@ -1103,5 +1117,50 @@ mod tests{
         let q=Tensor::zeros(Shape::new(&[1,2]).unwrap(),DType::I8,8).unwrap();
         assert!(matches!(cross_entropy(&q,&[Some(0)],8),Err(Error::Shape)));
         assert!(matches!(AdamW::new(l.shape().clone(),AdamWConfig{beta1:1.,..config()},32),Err(Error::Shape)));
+    }
+}
+
+#[derive(Clone,Copy,Debug)]
+pub struct LearningRateSchedule{
+    pub peak:f64,pub minimum:f64,pub warmup_steps:u64,pub total_steps:u64,
+}
+impl LearningRateSchedule{
+    /// Index is the upcoming optimizer update, starting at one.
+    pub fn rate(self,step:u64)->Result<f64,Error>{
+        if !self.peak.is_finite() || !self.minimum.is_finite() || self.minimum<=0.0 || self.peak<self.minimum || self.total_steps==0 || self.warmup_steps>=self.total_steps || step==0{return Err(Error::Shape);}
+        if step>=self.total_steps{return Ok(self.minimum);}
+        if step<=self.warmup_steps{return Ok(self.minimum+(self.peak-self.minimum)*(step as f64/self.warmup_steps as f64));}
+        let progress=(step-self.warmup_steps) as f64/(self.total_steps-self.warmup_steps) as f64;
+        Ok(self.minimum+(self.peak-self.minimum)*0.5*(1.0+(std::f64::consts::PI*progress).cos()))
+    }
+}
+impl FullModelTrainer{
+    /// Resume with the same schedule configuration and the restored step counter.
+    /// On failure restore the previous learning rate as well as model state.
+    pub fn step_batch_scheduled(&mut self,batch:&[crate::corpus::TrainingWindow],schedule:LearningRateSchedule,budget:usize)->Result<FullStep,Error>{
+        let rate=schedule.rate(self.steps.checked_add(1).ok_or(Error::Budget)?)?;
+        let previous=self.optimizer_config.learning_rate;
+        self.optimizer_config.learning_rate=rate;
+        for opt in &mut self.optimizers{opt.config.learning_rate=rate;}
+        let result=self.step_batch(batch,budget);
+        if result.is_err(){
+            self.optimizer_config.learning_rate=previous;
+            for opt in &mut self.optimizers{opt.config.learning_rate=previous;}
+        }
+        result
+    }
+}
+#[cfg(test)]
+mod schedule_tests{
+    use super::*;
+    #[test] fn warmup_decay_and_boundaries(){
+        let s=LearningRateSchedule{peak:0.01,minimum:0.001,warmup_steps:2,total_steps:6};
+        assert!((s.rate(1).unwrap()-0.0055).abs()<1e-12);
+        assert!((s.rate(2).unwrap()-0.01).abs()<1e-12);
+        assert!((s.rate(4).unwrap()-0.0055).abs()<1e-12);
+        assert_eq!(s.rate(6).unwrap(),0.001);
+        assert_eq!(s.rate(100).unwrap(),0.001);
+        assert!(s.rate(0).is_err());
+        assert!(LearningRateSchedule{warmup_steps:6,..s}.rate(1).is_err());
     }
 }
