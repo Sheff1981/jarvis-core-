@@ -1,7 +1,9 @@
 name: Native reference validation
 on:
   push:
-    branches: [feature/science-unified-n3]
+    branches: [main, feature/science-unified-n3]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
