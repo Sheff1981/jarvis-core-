@@ -713,10 +713,102 @@ fn serve(mut s:TcpStream,bundle:Option<&DialogueBundle>)->io::Result<()>{
     write!(s,"HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n",body.len())?;
     s.write_all(body.as_bytes())
 }
+// Bounded reference pretraining: complete documents, causal next-token targets.
+fn pretrain_windows(tok:&ByteBpe,doc:&str,mut emit:impl FnMut(&[usize],&[Option<usize>])->io::Result<()>)->io::Result<u64>{
+    use jarvis_native_reference::tokenizer::{BOS,EOS};
+    let mut ids=vec![BOS];
+    ids.extend(tok.encode(doc,1024*1024).map_err(|e|io::Error::other(format!("{e:?}")))?);
+    ids.push(EOS);
+    for start in (0..ids.len()-1).step_by(64){
+        let end=(start+64).min(ids.len()-1);
+        let targets=ids[start+1..=end].iter().copied().map(Some).collect::<Vec<_>>();
+        emit(&ids[start..end],&targets)?;
+    }
+    Ok((ids.len()-1) as u64)
+}
+fn pretrain_documents(root:&std::path::Path)->io::Result<Vec<String>>{
+    let mut docs=Vec::new();let mut total=0usize;
+    for path in dataset_files(root)?{
+        let mut doc=String::new();
+        std::fs::File::open(path)?.take(1024*1024+1).read_to_string(&mut doc)?;
+        total=total.checked_add(doc.len()).ok_or_else(||io::Error::other("Corpus overflow"))?;
+        if total>1024*1024 || doc.trim().is_empty(){return Err(io::Error::other("Empty document or split exceeds 1 MiB"));}
+        docs.push(doc);
+    }
+    Ok(docs)
+}
+fn foundation_pretrain(root:&std::path::Path,output:&std::path::Path,epochs:usize)->io::Result<()>{
+    use jarvis_native_reference::{tokenizer::{train_bpe,BpeTrainConfig},training::FullModelTrainer};
+    if !(1..=100).contains(&epochs){return Err(io::Error::other("Invalid epochs"));}
+    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    let train=pretrain_documents(&root.join("train"))?;
+    let validation=pretrain_documents(&root.join("validation"))?;
+    let mut seen=std::collections::BTreeSet::new();
+    for doc in train.iter().chain(&validation){
+        let key=doc.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        if !seen.insert(key){return Err(io::Error::other("Duplicate document or split leakage"));}
+    }
+    let learned=train_bpe(train.iter().map(String::as_str),BpeTrainConfig{target_vocab:512,min_frequency:2,max_corpus_bytes:1024*1024,max_work:100_000_000},&AtomicBool::new(false)).map_err(err)?;
+    let tok=learned.tokenizer().map_err(err)?;
+    let artifact=tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?;
+    let mut t=dialogue_trainer(tok.vocab_size()).map_err(err)?;
+    let evaluate=|t:&FullModelTrainer|->io::Result<f64>{
+        let mut sum=0.;let mut count=0u64;
+        for doc in &validation{
+            count+=pretrain_windows(&tok,doc,|ids,targets|{
+                sum+=t.evaluate(ids,targets,DIALOGUE_BUDGET).map_err(err)?.loss as f64*targets.len() as f64;Ok(())
+            })?;
+        }
+        let loss=sum/count as f64;
+        if !loss.is_finite(){return Err(io::Error::other("Non-finite validation loss"));}
+        Ok(loss)
+    };
+    let baseline=evaluate(&t)?;
+    println!("Baseline: loss={baseline:.6} perplexity={:.6}",baseline.exp());
+    std::fs::create_dir(output)?;
+    for epoch in 1..=epochs{
+        let mut tokens=0u64;
+        for doc in &train{
+            tokens+=pretrain_windows(&tok,doc,|ids,targets|{t.step(ids,targets,DIALOGUE_BUDGET).map_err(err)?;Ok(())})?;
+        }
+        let loss=evaluate(&t)?;
+        let path=output.join(format!("pretrain-{epoch:04}.jrv"));
+        save_dialogue_bundle(&path,&artifact,&t.checkpoint_bytes(DIALOGUE_BUDGET).map_err(err)?)?;
+        let (restored_tok,restored)=load_dialogue_bundle(&path)?;
+        if restored.steps()!=t.steps() || restored_tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?!=artifact || evaluate(&restored)?.to_bits()!=loss.to_bits(){return Err(io::Error::other("Pretraining checkpoint mismatch"));}
+        println!("Epoch {epoch}: steps={} tokens={tokens} validation_loss={loss:.6} perplexity={:.6} PASS checkpoint",t.steps(),loss.exp());
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod foundation_tests{
+    use super::*;
+    #[test]
+    fn causal_targets_cover_document(){
+        let tok=ByteBpe::new(&[]).unwrap();
+        let doc="a".repeat(130);
+        let mut pairs=Vec::new();
+        let n=pretrain_windows(&tok,&doc,|ids,targets|{
+            assert!(ids.len()<=64);
+            pairs.extend(ids.iter().copied().zip(targets.iter().map(|x|x.unwrap())));
+            Ok(())
+        }).unwrap();
+        assert_eq!(n,131);
+        assert_eq!(pairs.len(),131);
+        assert_eq!(pairs[0],(256,97));
+        assert_eq!(pairs[130],(97,257));
+        assert!(pairs.windows(2).all(|p|p[0].1==p[1].0));
+    }
+}
+
 fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     let bundle=if args.len()==2 && args[0]=="dialogue-serve"{Some(load_dialogue_bundle(std::path::Path::new(&args[1]))?)}else{None};
     if !args.is_empty() && bundle.is_none(){
+        if args.len()==4 && args[0]=="foundation-pretrain"{
+            let epochs=args[3].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
+            return foundation_pretrain(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),epochs);
+        }
         if args.len()==2 && args[0]=="cognitive-validate"{
             if !cognitive_validate(std::path::Path::new(&args[1]))?{return Err(io::Error::other("Cognitive gate failed"));}
             return Ok(());
