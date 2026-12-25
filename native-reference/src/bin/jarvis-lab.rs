@@ -378,7 +378,7 @@ fn dialogue_generalization(epochs:usize)->io::Result<String>{
     let validation=include_str!("../../corpora/dialogue-ru-v2/validation.tsv");
     let test=include_str!("../../corpora/dialogue-ru-v2/test.tsv");
     dialogue_corpus_check(train,validation,128)?;
-    dialogue_corpus_check(&format!("{train}\n{validation}"),test,128)?;
+    dialogue_corpus_check(&format!("{}\n{}",train.trim_end(),validation.trim_end()),test,128)?;
     use jarvis_native_reference::tokenizer::{train_bpe,BpeTrainConfig,ByteBpe};
     let docs=train.lines().flat_map(|line|{let (q,a)=line.split_once('\t').unwrap();[q,a]});
     let learned=train_bpe(docs,BpeTrainConfig{target_vocab:512,min_frequency:2,max_corpus_bytes:1024*1024,max_work:10_000_000},&AtomicBool::new(false)).map_err(err)?;
