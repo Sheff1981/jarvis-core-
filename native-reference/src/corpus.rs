@@ -347,3 +347,51 @@ mod audit_tests{
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum DatasetSplit { Train, Validation, Test }
+/// Stable content-based assignment; percentages are expected proportions, not quotas.
+pub fn dataset_split(text:&str,seed:u64,train_percent:u8,validation_percent:u8)->io::Result<DatasetSplit>{
+    let cutoff=u16::from(train_percent)+u16::from(validation_percent);
+    if train_percent==0 || validation_percent==0 || cutoff>=100{return Err(io::Error::other("Invalid split ratios"));}
+    let key=text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    if key.is_empty(){return Err(io::Error::other("Empty split document"));}
+    let mut bytes=seed.to_le_bytes().to_vec();bytes.extend_from_slice(key.as_bytes());
+    let hash=crate::training::checkpoint::sha256(&bytes);
+    let bucket=u64::from_le_bytes(hash[..8].try_into().unwrap())%100;
+    Ok(if bucket<u64::from(train_percent){DatasetSplit::Train}else if bucket<u64::from(cutoff){DatasetSplit::Validation}else{DatasetSplit::Test})
+}
+#[derive(Debug,Default,PartialEq,Eq)]
+pub struct SplitStats {pub train:u64,pub validation:u64,pub test:u64}
+/// Audit first, then emit one document at a time with its stable split.
+/// Caller must keep exclusive access for the entire operation.
+pub fn visit_dataset(corpus:&DiskCorpus,metadata_root:&std::path::Path,seed:u64,train_percent:u8,validation_percent:u8,mut emit:impl FnMut(DatasetSplit,&str)->io::Result<()>)->io::Result<SplitStats>{
+    dataset_split("ratio check",seed,train_percent,validation_percent)?;
+    audit_library(corpus,metadata_root)?;
+    let mut stats=SplitStats::default();
+    corpus.visit(|text|{
+        let split=dataset_split(text,seed,train_percent,validation_percent)?;
+        emit(split,text)?;
+        match split{DatasetSplit::Train=>stats.train+=1,DatasetSplit::Validation=>stats.validation+=1,DatasetSplit::Test=>stats.test+=1}
+        Ok(())
+    })?;
+    Ok(stats)
+}
+#[cfg(test)]
+mod split_tests{
+    use super::*;
+    #[test] fn stable_and_normalized(){
+        assert_eq!(dataset_split("Наука  и техника",42,90,5).unwrap(),dataset_split(" НАУКА\nИ ТЕХНИКА ",42,90,5).unwrap());
+        assert!(dataset_split("x",42,95,5).is_err());
+        assert!(dataset_split(" ",42,90,5).is_err());
+        let mut stats=SplitStats::default();
+        for i in 0..10000{
+            match dataset_split(&format!("document {i}"),42,90,5).unwrap(){
+                DatasetSplit::Train=>stats.train+=1,DatasetSplit::Validation=>stats.validation+=1,DatasetSplit::Test=>stats.test+=1
+            }
+        }
+        assert!((8700..9300).contains(&stats.train));
+        assert!((350..650).contains(&stats.validation));
+        assert!((350..650).contains(&stats.test));
+    }
+}
