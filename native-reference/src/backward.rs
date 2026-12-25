@@ -262,7 +262,7 @@ mod tests{
         assert!(matches!(matmul_backward(&a,&a,&a,31),Err(Error::Budget)));
         assert!(matches!(rms_norm_backward(&a,&s,&int,1e-5,B),Err(Error::Shape)));
         assert!(matches!(rms_norm_backward(&a,&s,&a,0.,B),Err(Error::Shape)));
-        assert!(matches!(rms_norm_backward(&a,&s,&a,39),Err(Error::Budget)));
+        assert!(matches!(rms_norm_backward(&a,&s,&a,1e-5,39),Err(Error::Budget)));
         assert!(matches!(swiglu_backward(&a,&s,&a,B),Err(Error::Shape)));
         assert!(matches!(swiglu_backward(&a,&a,&a,31),Err(Error::Budget)));
         assert!(matches!(rope_backward(&a,2,0,B),Err(Error::Shape)));
