@@ -21,3 +21,5 @@ jobs:
       - run: python -c "from jarvis.training_language import LanguageModel; m=LanguageModel(vocab=4,layers=1); s=[0,1,2,3]; a=m.loss(s[:-1],s[1:]).data; [m.train_step(s) for _ in range(60)]; b=m.loss(s[:-1],s[1:]).data; print('parameters',len(m.params),'initial_loss',a,'final_loss',b,'training_accuracy',sum(m.next_token(s[:i])==s[i] for i in range(1,len(s)))/3); assert b<a*0.5"
 
       - run: python -m jarvis.training_benchmark
+
+      - run: python -m jarvis.training_position
