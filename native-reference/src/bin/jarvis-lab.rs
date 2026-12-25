@@ -471,9 +471,13 @@ fn save_dialogue_bundle(path:&std::path::Path,tokenizer:&[u8],weights:&[u8])->io
     data.extend_from_slice(&(tokenizer.len() as u64).to_le_bytes());
     data.extend_from_slice(tokenizer);
     data.extend_from_slice(weights);
-    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(&data)?;
-    file.sync_all()
+    let mut tmp=path.as_os_str().to_os_string();tmp.push(".tmp");
+    let tmp=std::path::PathBuf::from(tmp);
+    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let result=(||{file.write_all(&data)?;file.sync_all()?;drop(file);std::fs::hard_link(&tmp,path)})();
+    let cleanup=std::fs::remove_file(&tmp);
+    result?;
+    cleanup
 }
 fn load_dialogue_bundle(path:&std::path::Path)->io::Result<(ByteBpe,jarvis_native_reference::training::FullModelTrainer)>{
     let mut data=Vec::new();
@@ -486,6 +490,61 @@ fn load_dialogue_bundle(path:&std::path::Path)->io::Result<(ByteBpe,jarvis_nativ
     if t.steps()==0{return Err(io::Error::other("No trained steps"));}
     Ok((tok,t))
 }
+
+fn dialogue_resume(input:&std::path::Path,corpus:&std::path::Path,output:&std::path::Path,epochs:usize)->io::Result<String>{
+    if !(1..=100).contains(&epochs){return Err(io::Error::other("Epochs must be 1..100"));}
+    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    let (tok,mut t)=load_dialogue_bundle(input)?;
+    let old=include_str!("../../corpora/dialogue-ru-v2/train.tsv");
+    let validation=include_str!("../../corpora/dialogue-ru-v2/validation.tsv");
+    let test=include_str!("../../corpora/dialogue-ru-v2/test.tsv");
+    let new=read_dialogue_corpus(corpus)?;
+    let new=new.lines().map(|line|line.split_once('\t').map(|(q,a)|format!("{}\t{}",q.split_whitespace().collect::<Vec<_>>().join(" "),a.trim())).ok_or_else(||io::Error::other("Expected TSV"))).collect::<io::Result<Vec<_>>>()?.join("\n");
+    let combined=format!("{}\n{}",old.trim_end(),new);
+    dialogue_corpus_check(&combined,&format!("{}\n{}",validation.trim_end(),test.trim_end()),128)?;
+    let encode=|data:&str|->io::Result<Vec<(Vec<usize>,Vec<Option<usize>>)>>{
+        data.lines().map(|line|{let (q,a)=line.split_once('\t').ok_or_else(||io::Error::other("Expected TSV"))?;bpe_instruction(&tok,q,a,128).map_err(err)}).collect()
+    };
+    let rows=encode(&combined)?;
+    let prior=encode(old)?;
+    let valid=encode(validation)?;
+    let fresh=encode(&new)?;
+    let loss=|t:&jarvis_native_reference::training::FullModelTrainer,rows:&[(Vec<usize>,Vec<Option<usize>>)]|->io::Result<f64>{
+        let mut sum=0.;let mut count=0;
+        for (ids,targets) in rows{let n=targets.iter().flatten().count();sum+=t.evaluate(ids,targets,DIALOGUE_BUDGET).map_err(err)?.loss as f64*n as f64;count+=n;}
+        if count==0{return Err(io::Error::other("Empty dataset"));}
+        Ok(sum/count as f64)
+    };
+    let start=t.steps();
+    let baseline=loss(&t,&valid)?;
+    let prior_loss=loss(&t,&prior)?;
+    let fresh_loss=loss(&t,&fresh)?;
+    let mut best_loss=fresh_loss;
+    let mut best=None;
+    let mut selected=0;
+    let mut rng=start.wrapping_add(42).max(1);
+    for epoch in 1..=epochs{
+        let mut order=(0..rows.len()).collect::<Vec<_>>();
+        for i in (1..order.len()).rev(){rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;order.swap(i,(rng%(i as u64+1)) as usize);}
+        for i in order{let (ids,targets)=&rows[i];t.step(ids,targets,DIALOGUE_BUDGET).map_err(err)?;}
+        let v=loss(&t,&valid)?;
+        let p=loss(&t,&prior)?;
+        let f=loss(&t,&fresh)?;
+        if v<=baseline+0.1 && p<=prior_loss+0.1 && f<best_loss{
+            best_loss=f;selected=epoch;
+            best=Some(t.checkpoint_bytes(DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?);
+        }
+        if epoch-selected>=5{break;}
+    }
+    let best=best.ok_or_else(||io::Error::other("FAIL: no checkpoint met retention and improvement gates; original unchanged"))?;
+    let restored=jarvis_native_reference::training::FullModelTrainer::from_checkpoint(&best,DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    let artifact=tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?;
+    save_dialogue_bundle(output,&artifact,&best)?;
+    let (_,verified)=load_dialogue_bundle(output)?;
+    if verified.steps()!=restored.steps(){return Err(io::Error::other("Checkpoint verification failed"));}
+    Ok(format!("PASS: continued training; steps {start} -> {}; selected epoch {selected}\nOld training loss: {prior_loss:.6} -> {:.6}\nValidation loss: {baseline:.6} -> {:.6}\nNew training loss: {fresh_loss:.6} -> {best_loss:.6}",verified.steps(),loss(&verified,&prior)?,loss(&verified,&valid)?))
+}
+
 fn dialogue_answer(tok:&ByteBpe,t:&jarvis_native_reference::training::FullModelTrainer,q:&str)->io::Result<String>{
     use jarvis_native_reference::{generation::{generate_incremental,GenerationConfig},tokenizer::{BOS,USER,EOS,ASSISTANT}};
     let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
@@ -553,6 +612,10 @@ fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     let bundle=if args.len()==2 && args[0]=="dialogue-serve"{Some(load_dialogue_bundle(std::path::Path::new(&args[1]))?)}else{None};
     if !args.is_empty() && bundle.is_none(){
+        if args.len()==5 && args[0]=="dialogue-resume"{
+            let epochs=args[4].to_str().and_then(|s|s.parse::<usize>().ok()).ok_or_else(||io::Error::other("Invalid epochs"))?;
+            println!("{}",dialogue_resume(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),std::path::Path::new(&args[3]),epochs)?);return Ok(());
+        }
         if args.len()==3 && args[0]=="dialogue-save"{
             let epochs=args[1].to_str().and_then(|s|s.parse::<usize>().ok()).ok_or_else(||io::Error::other("Invalid epochs"))?;
             println!("{}",dialogue_generalization(epochs,Some(std::path::Path::new(&args[2])))?);return Ok(());
