@@ -98,8 +98,74 @@ impl BlockWeights<'_> {
     }
 }
 
+
+/// CPU reference backward pass. Recomputes activations; conservative aggregate
+/// numeric payload reservation, excluding borrowed inputs and weights.
+pub struct BlockGrad {
+    pub input:Tensor, pub attention_norm:Tensor, pub q:Tensor,pub k:Tensor,
+    pub v:Tensor,pub o:Tensor,pub ffn_norm:Tensor,pub gate:Tensor,pub up:Tensor,pub down:Tensor,
+}
+impl BlockWeights<'_>{
+    pub fn backward(&self,c:BlockConfig,x:&Tensor,dy:&Tensor,offset:usize,budget:usize)->Result<BlockGrad,Error>{
+        use crate::{backend::CpuReference,backward::*};
+        if x.shape()!=dy.shape(){return Err(Error::Shape);}
+        let d=x.shape().dims();
+        if d.len()!=2 || self.gate.shape().dims().len()!=2{return Err(Error::Shape);}
+        let ff=d[0].checked_mul(self.gate.shape().dims()[1]).ok_or(Error::Budget)?;
+        let mut units=x.shape().elements().checked_add(ff).ok_or(Error::Budget)?;
+        for w in [self.attention_norm,self.q,self.k,self.v,self.o,self.ffn_norm,self.gate,self.up,self.down]{
+            units=units.checked_add(w.shape().elements()).ok_or(Error::Budget)?;
+        }
+        let required=units.checked_mul(256).ok_or(Error::Budget)?;
+        if required>budget{return Err(Error::Budget);}
+        let b=CpuReference;
+        // Reuse forward validation before recomputing the tape.
+        self.forward(&b,c,x,offset,budget)?;
+        let n=b.normalize_last(x,self.attention_norm,None,false,c.epsilon,budget)?;
+        let q=b.rope(&b.matmul(&n,self.q,budget)?,c.heads,offset,budget)?;
+        let k=b.rope(&b.matmul(&n,self.k,budget)?,c.heads,offset,budget)?;
+        let v=b.matmul(&n,self.v,budget)?;
+        let a=b.attention(&q,&k,&v,c.heads,true,0,budget)?;
+        let r=b.add(x,&b.matmul(&a,self.o,budget)?,budget)?;
+        let m=b.normalize_last(&r,self.ffn_norm,None,false,c.epsilon,budget)?;
+        let g=b.matmul(&m,self.gate,budget)?;
+        let u=b.matmul(&m,self.up,budget)?;
+        let h=b.swiglu(&g,&u,budget)?;
+        let dd=matmul_backward(&h,self.down,dy,budget)?;
+        let gu=swiglu_backward(&g,&u,&dd.first,budget)?;
+        let dg=matmul_backward(&m,self.gate,&gu.first,budget)?;
+        let du=matmul_backward(&m,self.up,&gu.second,budget)?;
+        let dn=rms_norm_backward(&r,self.ffn_norm,&b.add(&dg.first,&du.first,budget)?,c.epsilon,budget)?;
+        let dr=b.add(dy,&dn.first,budget)?;
+        let o=matmul_backward(&a,self.o,&dr,budget)?;
+        let att=attention_backward(&q,&k,&v,&o.first,c.heads,true,0,budget)?;
+        let dq=matmul_backward(&n,self.q,&rope_backward(&att.q,c.heads,offset,budget)?,budget)?;
+        let dk=matmul_backward(&n,self.k,&rope_backward(&att.k,c.heads,offset,budget)?,budget)?;
+        let dv=matmul_backward(&n,self.v,&att.v,budget)?;
+        let sum=b.add(&b.add(&dq.first,&dk.first,budget)?,&dv.first,budget)?;
+        let dx=rms_norm_backward(x,self.attention_norm,&sum,c.epsilon,budget)?;
+        Ok(BlockGrad{input:b.add(&dr,&dx.first,budget)?,attention_norm:dx.second,
+            q:dq.second,k:dk.second,v:dv.second,o:o.second,ffn_norm:dn.second,
+            gate:dg.second,up:du.second,down:dd.second})
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test] fn block_backward_input_and_budget(){
+        let x=t(&[2,2], &[0.3,0.7,-0.2,0.4]);let s=t(&[2], &[1.,0.8]);
+        let w=t(&[2,2], &[0.2,0.3,-0.1,0.4]);let g=t(&[2,2], &[0.1,-0.2,0.4,0.3]);
+        let weights=weights(&s,&w,&w);let budget=65536;
+        let grad=weights.backward(cfg(),&x,&g,3,budget).unwrap();
+        for i in 0..4{
+            let mut p=values(&x).to_vec();let mut m=p.clone();p[i]+=0.001;m[i]-=0.001;
+            let loss=|z:&[f32]|values(&weights.forward(&CpuReference,cfg(),&t(&[2,2],z),3,budget).unwrap()).iter().zip(values(&g)).map(|(a,b)|a*b).sum::<f32>();
+            let numeric=(loss(&p)-loss(&m))/(p[i]-m[i]);
+            assert!((numeric-values(&grad.input)[i]).abs()<0.002);
+        }
+        assert!(matches!(weights.backward(cfg(),&x,&g,3,1),Err(Error::Budget)));
+    }
+
     use super::*;
     use crate::{backend::CpuReference, storage::Storage, tensor::Shape};
     fn t(d: &[usize], v: &[f32]) -> Tensor {
