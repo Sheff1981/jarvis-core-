@@ -92,3 +92,56 @@ mod tests {
         assert_eq!(r.iter().map(|(k,_)| k).collect::<Vec<_>>(),vec!["a","z"]);
     }
 }
+
+/// Dense decoder layout matching language::LanguageModel (untied output head).
+#[derive(Debug, Clone, Copy)]
+pub struct DecoderLayout {
+    pub vocab:u64, pub hidden:u64, pub heads:u64, pub layers:u32, pub ff:u64,
+}
+impl DecoderLayout {
+    pub fn registry(self,dtype:DType,budget:u64)->Result<Registry,RegistryError>{
+        let Self{vocab,hidden,heads,layers,ff}=self;
+        if vocab==0 || hidden==0 || heads==0 || ff==0 || layers==0 || layers>4096
+            || hidden%heads!=0 || (hidden/heads)%2!=0 {
+            return Err(RegistryError::InvalidShape);
+        }
+        let mut r=Registry::new(budget);
+        r.register("embedding",&[vocab,hidden],dtype)?;
+        for i in 0..layers{
+            for (name,shape) in [
+                ("attention_norm",vec![hidden]),("q",vec![hidden,hidden]),
+                ("k",vec![hidden,hidden]),("v",vec![hidden,hidden]),
+                ("o",vec![hidden,hidden]),("ffn_norm",vec![hidden]),
+                ("gate",vec![hidden,ff]),("up",vec![hidden,ff]),
+                ("down",vec![ff,hidden])] {
+                r.register(&format!("layers.{i:04}.{name}"),&shape,dtype)?;
+            }
+        }
+        r.register("final_norm",&[hidden],dtype)?;
+        r.register("head",&[hidden,vocab],dtype)?;
+        Ok(r)
+    }
+    /// Candidate billion-scale configuration, not a trained model.
+    pub const BILLION:Self=Self{vocab:32000,hidden:2048,heads:16,layers:20,ff:4608};
+}
+#[cfg(test)]
+mod layout_tests{
+    use super::*;
+    #[test]fn small_exact(){
+        let c=DecoderLayout{vocab:10,hidden:4,heads:2,layers:2,ff:8};
+        let r=c.registry(DType::F32,1680).unwrap();
+        assert_eq!(r.elements(),420);
+    }
+    #[test]fn billion(){
+        let r=DecoderLayout::BILLION.registry(DType::F32,u64::MAX).unwrap();
+        assert_eq!(r.elements(),1032931328);
+        assert_eq!(r.iter().count(),183);
+        assert_eq!(r.get("layers.0019.down").unwrap().shape,vec![4608,2048]);
+    }
+    #[test]fn invalid_and_budget(){
+        let c=DecoderLayout::BILLION;
+        assert!(matches!(c.registry(DType::F32,1),Err(RegistryError::Budget)));
+        assert!(matches!(DecoderLayout{heads:3,..c}.registry(DType::F32,u64::MAX),Err(RegistryError::InvalidShape)));
+        assert!(matches!(DecoderLayout{vocab:u64::MAX,..c}.registry(DType::F32,u64::MAX),Err(RegistryError::Overflow)));
+    }
+}
