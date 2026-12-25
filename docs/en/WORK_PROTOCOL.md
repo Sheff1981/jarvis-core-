@@ -36,3 +36,6 @@ Regression reference: 583 tests. Keep reference solutions, private holdout and m
 
 ## First microcorpus (2026-12-25)
 Regression reference: 585 tests. Permission is pinned to exact course only; temporary DB, private archive and independent holdout. Verify hashes; never equate reference checks with model baseline.
+
+## Mathematics Core / N4 (2026-12-25)
+Regression reference: 594 tests. Calculator testing is not model training. Never promote a candidate without independent improvement; do not publish private weights or treat CRC verification as tensor recovery.

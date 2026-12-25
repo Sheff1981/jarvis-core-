@@ -187,3 +187,15 @@ Next action: prepare offline non-destructive N1 verification on fixtures without
 
 ---
 
+
+---
+
+# Checkpoint — 2026-12-25, 11:29 MSK
+
+- Reconciled the three PDFs dated 2026-10-16 and HEAD `9bea06e7df320b5fbbee57f4305e8dae13af460a`; CI #1508 success, Windows/Ubuntu 585 tests each. All 277 existing Python files in local snapshot matched source HEAD git blob SHAs. The architecture proposal is not acceptance.
+- Owner-requested offline Mathematics Core v0.1 preparation for civilian educational tasks: `jarvis/mathematics_core.py`, `tests/test_mathematics_core.py`, commit `d96f7f80d483ea630495a21f3ba8e4fa3567b74e`. Exact rational arithmetic, linear equation and linear system with residual verification, rectangle area/perimeter, polynomials, polynomial derivative and definite integral, descriptive statistics and rational root bracket. Strict bounded data-only contract, no eval, network, model or hardware control. Results include method, version and exactness.
+- Local 594/594, 9 new tests; CI #1510 triggered, outcome unverified at recording time. No Assistant/voice integration, math training or weight changes. This is a calculator, not a universal mathematical neural model; independent assessment and acceptance remain needed.
+- N4: recovered private v0.0.4 archive, SHA-256 `38adbb4a7590f2fc54d971062e552689ac8c4b5c61fe11780ba50216157099c8`, all 7 file CRCs valid. Historical report.json: candidate rejected, validation exact 0/40 and heldout exact 0/60; lower loss is not improved exact answers. README reports retaining v0.0.2; tensor equality and an independent rerun of baseline were not verified (PyTorch unavailable in current environment). Weights were not published or executed.
+- N0–N4 and hardware criteria remain unaccepted. main, laptop and VPS untouched; no spending.
+- Single next action: safely load saved checkpoint in an available compatible CPU environment and repeat independent baseline without changing weights.
+
