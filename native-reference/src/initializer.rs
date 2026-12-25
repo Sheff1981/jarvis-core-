@@ -76,3 +76,72 @@ mod tests {
         assert_eq!(a,[7.;2]);
     }
 }
+
+/// Versioned initialization policy for the dense decoder registry.
+pub const DECODER_POLICY_VERSION:u32=1;
+pub fn decoder_policy(name:&str,p:&Parameter)->Result<Init,InitError>{
+    if p.dtype!=DType::F32 {return Err(InitError::Format);}
+    let role=if let Some(rest)=name.strip_prefix("layers."){
+        let (index,role)=rest.split_once('.').ok_or(InitError::Configuration)?;
+        if index.len()!=4 || !index.bytes().all(|b|b.is_ascii_digit()){
+            return Err(InitError::Configuration);
+        }
+        match role{
+            "attention_norm"|"ffn_norm"|"q"|"k"|"v"|"o"|"gate"|"up"|"down"=>role,
+            _=>return Err(InitError::Configuration),
+        }
+    }else{
+        match name{"embedding"|"head"|"final_norm"=>name,_=>return Err(InitError::Configuration)}
+    };
+    let elements=p.shape.iter().try_fold(1u64,|a,&b|a.checked_mul(b));
+    if p.shape.contains(&0)||elements!=Some(p.elements)||p.dtype.bytes(p.elements)!=Some(p.bytes){
+        return Err(InitError::Configuration);
+    }
+    match (role,p.shape.as_slice()){
+        ("attention_norm"|"ffn_norm"|"final_norm",[_])=>Ok(Init::One),
+        ("embedding",[_,_])=>Ok(Init::Normal{std:0.02}),
+        ("q"|"k"|"v"|"o"|"gate"|"up"|"down"|"head",[a,b])=>Ok(Init::XavierUniform{fan_in:*a,fan_out:*b}),
+        _=>Err(InitError::Configuration),
+    }
+}
+pub fn fill_decoder(registry:&crate::parameters::Registry,name:&str,seed:u64,offset:u64,out:&mut[f32])->Result<(),InitError>{
+    let p=registry.get(name).ok_or(InitError::Configuration)?;
+    fill(p,decoder_policy(name,p)?,parameter_seed(seed,name),offset,out)
+}
+#[cfg(test)]
+mod policy_tests{
+    use super::*;
+    use crate::parameters::{DecoderLayout,Registry};
+    #[test]fn all_billion_roles(){
+        let r=DecoderLayout::BILLION.registry(DType::F32,u64::MAX).unwrap();
+        for (name,p) in r.iter(){
+            let init=decoder_policy(name,p).unwrap();
+            let mut out=[0.;8];
+            fill_decoder(&r,name,42,0,&mut out).unwrap();
+            assert!(out.iter().all(|x|x.is_finite()));
+            if name.ends_with("_norm"){assert_eq!(init,Init::One);assert_eq!(out,[1.;8]);}
+        }
+    }
+    #[test]fn deterministic_chunks(){
+        let r=DecoderLayout::BILLION.registry(DType::F32,u64::MAX).unwrap();
+        let mut a=[0.;16];let mut b=[0.;16];
+        fill_decoder(&r,"layers.0000.q",42,100,&mut a).unwrap();
+        fill_decoder(&r,"layers.0000.q",42,100,&mut b[..5]).unwrap();
+        fill_decoder(&r,"layers.0000.q",42,105,&mut b[5..]).unwrap();
+        assert_eq!(a,b);
+        fill_decoder(&r,"layers.0000.k",42,100,&mut b).unwrap();
+        assert_ne!(a,b);
+    }
+    #[test]fn rejects_unknown_and_invalid(){
+        let mut r=Registry::new(1024);
+        r.register("unknown",&[2,2],DType::F32).unwrap();
+        r.register("layers.0000.q",&[4],DType::F32).unwrap();
+        r.register("embedding",&[2,2],DType::I8).unwrap();
+        let mut out=[7.;2];
+        for name in ["unknown","layers.0000.q","missing"]{
+            assert_eq!(fill_decoder(&r,name,0,0,&mut out),Err(InitError::Configuration));
+        }
+        assert_eq!(fill_decoder(&r,"embedding",0,0,&mut out),Err(InitError::Format));
+        assert_eq!(out,[7.;2]);
+    }
+}
