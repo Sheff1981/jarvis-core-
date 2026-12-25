@@ -592,19 +592,22 @@ fn knowledge_validate(path:&std::path::Path)->io::Result<(String,bool)>{
     benchmark_validate(path,"Knowledge",include_str!("../../corpora/knowledge-ru-v1/train.tsv"),include_str!("../../corpora/knowledge-ru-v1/test.tsv"))
 }
 fn benchmark_validate(path:&std::path::Path,label:&str,train:&str,test:&str)->io::Result<(String,bool)>{
-    use jarvis_native_reference::{generation::{generate_incremental,GenerationConfig},tokenizer::EOS};
     dialogue_corpus_check(train,test,4096)?;
     let (tok,t)=load_dialogue_bundle(path)?;
+    benchmark_loaded(&tok,&t,label,test)
+}
+fn benchmark_loaded(tok:&ByteBpe,t:&jarvis_native_reference::training::FullModelTrainer,label:&str,test:&str)->io::Result<(String,bool)>{
+    use jarvis_native_reference::{generation::{generate_incremental,GenerationConfig},tokenizer::EOS};
     let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
     let mut report=format!("{label} benchmark v1; checkpoint steps: {}\n",t.steps());
     let mut correct=0;let mut total=0;let mut valid=0;let mut ended=0;
     let mut intermediate=0;let mut final_step=0;
     for line in test.lines(){
         let (q,a)=line.split_once('\t').ok_or_else(||io::Error::other("Expected TSV"))?;
-        let (ids,targets)=bpe_instruction(&tok,q,a,128).map_err(err)?;
+        let (ids,targets)=bpe_instruction(tok,q,a,512).map_err(err)?;
         let prefix=targets.iter().position(Option::is_some).ok_or_else(||io::Error::other("Missing target"))?+1;
         let g=t.with_model(|model|generate_incremental(model,&CpuReference,&ids[..prefix],GenerationConfig{sampling:Sampling{temperature:0.,top_k:0,top_p:1.,seed:42},max_new_tokens:48,eos:Some(EOS),forbidden:&[256,258,259,260,261,262],budget:DIALOGUE_BUDGET},&AtomicBool::new(false))).map_err(err)?;
-        let bytes=decode_dialogue_tokens(&tok,g.generated()).map_err(err)?;
+        let bytes=decode_dialogue_tokens(tok,g.generated()).map_err(err)?;
         let eos=g.generated().last()==Some(&EOS);
         let utf8=std::str::from_utf8(&bytes).is_ok();
         let ok=eos && bytes==a.as_bytes();
@@ -620,6 +623,26 @@ fn benchmark_validate(path:&std::path::Path,label:&str,train:&str,test:&str)->io
     let passed=correct==total;
     report.push_str(&format!("{}: exact {correct}/{total}; UTF-8 {valid}/{total}; EOS {ended}/{total}\n",if passed{"PASS"}else{"FAIL"}));
     Ok((report,passed))
+}
+fn cognitive_validate(path:&std::path::Path)->io::Result<bool>{
+    let (tok,t)=load_dialogue_bundle(path)?;
+    let domains=[("Dialogue",include_str!("../../corpora/dialogue-ru-v2/train.tsv"),include_str!("../../corpora/dialogue-ru-v2/test.tsv")),
+("Knowledge",include_str!("../../corpora/knowledge-ru-v1/train.tsv"),include_str!("../../corpora/knowledge-ru-v1/test.tsv")),
+("Reasoning",include_str!("../../corpora/reasoning-ru-v1/train.tsv"),include_str!("../../corpora/reasoning-ru-v1/test.tsv")),
+("Math",include_str!("../../corpora/math-ru-v1/train.tsv"),include_str!("../../corpora/math-ru-v1/test.tsv")),
+("Logic",include_str!("../../corpora/logic-ru-v1/train.tsv"),include_str!("../../corpora/logic-ru-v1/test.tsv")),
+("Causal",include_str!("../../corpora/causal-ru-v1/train.tsv"),include_str!("../../corpora/causal-ru-v1/test.tsv")),
+("Planning",include_str!("../../corpora/planning-ru-v1/train.tsv"),include_str!("../../corpora/planning-ru-v1/test.tsv")),
+("Correction",include_str!("../../corpora/correction-ru-v1/train.tsv"),include_str!("../../corpora/correction-ru-v1/test.tsv"))];
+    let mut passed=0;
+    for (label,train,test) in domains{
+        dialogue_corpus_check(train,test,4096)?;
+        let (report,ok)=benchmark_loaded(&tok,&t,label,test)?;
+        println!("{report}");
+        passed+=usize::from(ok);
+    }
+    println!("Cognitive gate: {passed}/8 disciplines passed (all answers exact with EOS)");
+    Ok(passed==8)
 }
 #[cfg(test)]
 #[test]
@@ -694,6 +717,10 @@ fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     let bundle=if args.len()==2 && args[0]=="dialogue-serve"{Some(load_dialogue_bundle(std::path::Path::new(&args[1]))?)}else{None};
     if !args.is_empty() && bundle.is_none(){
+        if args.len()==2 && args[0]=="cognitive-validate"{
+            if !cognitive_validate(std::path::Path::new(&args[1]))?{return Err(io::Error::other("Cognitive gate failed"));}
+            return Ok(());
+        }
         if args.len()==2 && (args[0]=="knowledge-validate" || args[0]=="reasoning-validate" || args[0]=="math-validate" || args[0]=="logic-validate" || args[0]=="causal-validate" || args[0]=="planning-validate" || args[0]=="correction-validate"){
             let path=std::path::Path::new(&args[1]);
             let (report,passed)=if args[0]=="knowledge-validate"{knowledge_validate(path)?}else if args[0]=="correction-validate"{benchmark_validate(path,"Correction",include_str!("../../corpora/correction-ru-v1/train.tsv"),include_str!("../../corpora/correction-ru-v1/test.tsv"))?}else if args[0]=="planning-validate"{benchmark_validate(path,"Planning",include_str!("../../corpora/planning-ru-v1/train.tsv"),include_str!("../../corpora/planning-ru-v1/test.tsv"))?}else if args[0]=="causal-validate"{benchmark_validate(path,"Causal",include_str!("../../corpora/causal-ru-v1/train.tsv"),include_str!("../../corpora/causal-ru-v1/test.tsv"))?}else if args[0]=="logic-validate"{benchmark_validate(path,"Logic",include_str!("../../corpora/logic-ru-v1/train.tsv"),include_str!("../../corpora/logic-ru-v1/test.tsv"))?}else if args[0]=="math-validate"{benchmark_validate(path,"Math",include_str!("../../corpora/math-ru-v1/train.tsv"),include_str!("../../corpora/math-ru-v1/test.tsv"))?}else{benchmark_validate(path,"Reasoning",include_str!("../../corpora/reasoning-ru-v1/train.tsv"),include_str!("../../corpora/reasoning-ru-v1/test.tsv"))?};
