@@ -1,3 +1,14 @@
+# Current checkpoint — 2026-12-25, 10:36 MSK
+
+- Reconciled three PDFs dated 2026-10-16, HEAD `7a8e5758074e37a9e7ef3c3036da0941b326bf4c` and CI #1502 success (583 tests). Owner's “Next stage” after the one-time course approval request interpreted as consent for this original course only.
+- Master 4 / N3: first authorized Python microcorpus actually built. Commit `68d8aac99e31ec006cae93a104ece7f8d6d83423`: `jarvis/programming_curriculum.py`, `tests/test_programming_curriculum.py`, `docs/{ru,en}/PYTHON_MICROCORPUS_V1.md`. Build uses temporary DialogueCorpus, explicit attestations, Dataset Factory, holdout check and repeat export of same snapshot. No live DB changes.
+- 20 examples, train 16 / validation 2 / test 2, zero duplicates; 63 reference checks, 10 independent holdout references rechecked, holdout excluded from archive. Dataset SHA `9f298f0374cbbb6ece0ccdf39321fd8ac6c3aeb7ea3caf9267b0cdb3115f1948`. ZIP in private project Library, SHA `8dcf16435bbe98c66625e5f89b097e3de0d808dc930933c7af09b894c2db94b8`. Same-snapshot exports matched byte for byte.
+- CI #1504 success Windows/Ubuntu, 585 tests each, profiles 127/26 files; local 585 tests, no regression errors. main verified unchanged. Laptop/VPS untouched, no spending.
+- No real model baseline or weight training. Microcorpus too small to infer model competence; exact overlap checks do not guarantee semantic isolation. N3/Master 4 and previous N0/N1/N2 acceptance remain open.
+- Single next action: measure baseline of an actual available model using the independent holdout, without training or revealing its reference answers. Record blocker if device unavailable.
+
+---
+
 # Current checkpoint — 2026-12-25, 09:38 MSK
 
 - Reconciled three PDFs dated 2026-10-16, HEAD `3f2b1e7b10e7087064398c221d47670a64298f1e` and CI #1498 success (579 tests). Owner requested starting programming education without a paid server.

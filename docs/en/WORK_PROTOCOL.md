@@ -33,3 +33,6 @@ Regression reference: 579 tests. Explicitly permitted operator-reviewed data onl
 
 ## Python Academy (2026-12-25)
 Regression reference: 583 tests. Keep reference solutions, private holdout and model results separate. Explicit rights and review are required; do not execute untrusted model code with PythonPracticeRunner.
+
+## First microcorpus (2026-12-25)
+Regression reference: 585 tests. Permission is pinned to exact course only; temporary DB, private archive and independent holdout. Verify hashes; never equate reference checks with model baseline.
