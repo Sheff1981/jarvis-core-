@@ -310,3 +310,65 @@ mod kv_tests{
         assert_eq!(out[1],6.);
     }
 }
+
+impl BlockWeights<'_> {
+    /// One-token forward pass. Cache belongs to this layer and sequence.
+    /// Budget covers temporary payloads, excluding preallocated cache and weights.
+    pub fn forward_token(&self,b:&dyn Backend,c:BlockConfig,x:&Tensor,cache:&mut KvCache,budget:usize)->Result<Tensor,Error>{
+        use crate::{storage::Storage,tensor::Shape};
+        let h=cache.hidden;let pos=cache.len();
+        if pos>=cache.capacity{return Err(Error::Budget);}
+        check(x,&[1,h])?;
+        if c.heads==0 || h%c.heads!=0 || (h/c.heads)%2!=0 || !c.epsilon.is_finite() || c.epsilon<=0. || pos>1_000_000{return Err(Error::Shape);}
+        check(self.attention_norm,&[h])?;check(self.ffn_norm,&[h])?;
+        for w in [self.q,self.k,self.v,self.o]{check(w,&[h,h])?;}
+        let gd=self.gate.shape().dims();if gd.len()!=2{return Err(Error::Shape);}
+        let ff=gd[1];check(self.gate,&[h,ff])?;check(self.up,&[h,ff])?;check(self.down,&[ff,h])?;
+        fn vals(t:&Tensor)->Result<&[f32],Error>{match t.storage(){Storage::F32(v)=>Ok(v),_=>Err(Error::Shape)}}
+        let n=b.normalize_last(x,self.attention_norm,None,false,c.epsilon,budget)?;
+        let q0=b.matmul(&n,self.q,available(budget,&[&n])?)?;
+        let q=b.rope(&q0,c.heads,pos,available(budget,&[&n,&q0])?)?;drop(q0);
+        let k0=b.matmul(&n,self.k,available(budget,&[&n,&q])?)?;
+        let k=b.rope(&k0,c.heads,pos,available(budget,&[&n,&q,&k0])?)?;drop(k0);
+        let v=b.matmul(&n,self.v,available(budget,&[&n,&q,&k])?)?;drop(n);
+        cache.append(pos,vals(&k)?,vals(&v)?)?;drop((k,v));
+        let result=(||{
+            let left=available(budget,&[&q])?;
+            if h.checked_mul(4).ok_or(Error::Budget)?>left{return Err(Error::Budget);}
+            let mut a=Vec::new();a.try_reserve_exact(h).map_err(|_|Error::Budget)?;a.resize(h,0.);
+            cache.attend(vals(&q)?,c.heads,&mut a)?;
+            drop(q);
+            let a=Tensor::from_f32(Shape::new(&[1,h])?,a,budget)?;
+            let p=b.matmul(&a,self.o,available(budget,&[&a])?)?;drop(a);
+            let r=b.add(x,&p,available(budget,&[&p])?)?;drop(p);
+            let n=b.normalize_last(&r,self.ffn_norm,None,false,c.epsilon,available(budget,&[&r])?)?;
+            let g=b.matmul(&n,self.gate,available(budget,&[&r,&n])?)?;
+            let u=b.matmul(&n,self.up,available(budget,&[&r,&n,&g])?)?;drop(n);
+            let a=b.swiglu(&g,&u,available(budget,&[&r,&g,&u])?)?;drop((g,u));
+            let d=b.matmul(&a,self.down,available(budget,&[&r,&a])?)?;drop(a);
+            b.add(&r,&d,available(budget,&[&r,&d])?)
+        })();
+        if result.is_err(){cache.truncate(pos)?;}
+        result
+    }
+}
+#[cfg(test)]
+mod incremental_tests{
+    use super::*;
+    use crate::{backend::CpuReference,storage::Storage,tensor::Shape};
+    fn t(d:&[usize],v:&[f32])->Tensor{Tensor::from_f32(Shape::new(d).unwrap(),v.to_vec(),4096).unwrap()}
+    fn vals(t:&Tensor)->&[f32]{match t.storage(){Storage::F32(v)=>v,_=>panic!("FP32")}}
+    #[test]fn full_sequence_parity_and_rollback(){
+        let s=t(&[2],&[1.,0.8]);let w=t(&[2,2],&[0.2,0.3,-0.1,0.4]);
+        let weights=BlockWeights{attention_norm:&s,q:&w,k:&w,v:&w,o:&w,ffn_norm:&s,gate:&w,up:&w,down:&w};
+        let c=BlockConfig{heads:1,epsilon:1e-5};let x=[1.,2.,-1.,0.5,0.3,-0.7];
+        let full=weights.forward(&CpuReference,c,&t(&[3,2],&x),0,4096).unwrap();
+        let mut cache=KvCache::new(2,4,64).unwrap();
+        for (i,row) in x.chunks_exact(2).enumerate(){
+            let y=weights.forward_token(&CpuReference,c,&t(&[1,2],row),&mut cache,4096).unwrap();
+            for (a,b) in vals(&y).iter().zip(&vals(&full)[i*2..i*2+2]){assert!((a-b).abs()<2e-5);}
+        }
+        assert!(weights.forward_token(&CpuReference,c,&t(&[1,2],&[1.,2.]),&mut cache,1).is_err());
+        assert_eq!(cache.len(),3);
+    }
+}
