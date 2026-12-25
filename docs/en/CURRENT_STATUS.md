@@ -1,3 +1,14 @@
+# Current checkpoint — 2026-12-25, 08:09 MSK
+
+- Reconciled all three PDFs dated 2026-10-16, initial HEAD `ff65ee58b18853388f7c6bb3e6acc8ccd5af102d`, CI #1494 success (565 tests). Owner approved continued offline work.
+- Master 4 / N2–N3: scoped retrieval and strict corpus preparation implemented without a new database. `jarvis/{facts,brain,knowledge_search,assistant,dialogue_corpus,dialogue_export,dataset_factory,release_delivery}.py`, `voice_chat.py`, `ai_chat.py`, `tests/test_{knowledge_access,dataset_factory}.py`, `.gitignore`, `docs/{ru,en}/KNOWLEDGE_DATASET_CONTOUR.md`.
+- Commit `c50955c784b107cf3096a359526b189d95dccbb9`: additive migrations preserving old rows, fact provenance, isolated project UUID/name retrieval, separate learning database, no automatic history/private-record ingestion for training. Explicit consent, review, rights and privacy attestation; reproducible manifest, SHA-256, deduplication, grouped train/validation/test, conflict/public-benchmark checks, revocation/deletion.
+- Local 579 tests (14 new); CI #1496 success on Windows and Ubuntu, 579 tests each; delivery rehearsal 126/24 files, matching hashes on both systems. No final regression failures. Verified main: `7cfdadeefe7b6e82c820aa30e23645c0b656b116`.
+- Master 4/N2/N3 acceptance incomplete: synthetic data only; no actual permitted corpus, hidden holdout, model baseline, manual rights/privacy verification or hardware record. Heuristics cannot guarantee absence of all PII/semantic duplicates. N0/N1 also unaccepted. Laptop and VPS unchanged, no spending or weight training.
+- Single next action: build and manually accept a first permitted microcorpus and independent holdout without private conversations.
+
+---
+
 # Current checkpoint — 2026-12-25, 07:29 MSK
 
 - Reconciled all three PDFs dated 2026-10-16, initial HEAD `4fa30ccba339d1f38801a608de9f8c57c050bb7b`, CI #1488 success (555 tests).

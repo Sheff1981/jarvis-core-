@@ -27,3 +27,6 @@ Regression reference: 555 tests. Audit and SQLite snapshots only on authorized l
 
 ## N1 — delivery (2026-12-25)
 Regression reference: 565 tests. Exact SHA, trusted manifest hash, separate data and isolated rehearsal only. Do not equate syntax checks with service execution or CI with device acceptance.
+
+## Master 4 / N2–N3 (2026-12-25)
+Regression reference: 579 tests. Explicitly permitted operator-reviewed data only, separated groups and trusted manifest; do not transfer private data, keep exports outside Git. Synthetic CI does not replace real corpus acceptance or baseline.
