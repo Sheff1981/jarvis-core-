@@ -1,3 +1,9 @@
+# 2026-12-25 — N3 v0.3.5: concept review and multi-step corpus
+
+CI #1530 succeeded. Reviewed exact v2 preview (SHA d25b63ae05e1ee47f64d97eaf6bdfda4b32803ca33017afd61f1915ffc84ffae): 40 records, 32 retained and 8 refined across 4 bilingual families. Assistant technical review, not independent expert certification. Added 96 RU/EN records (48 problems, 12 families) with reasoning steps and separate computational oracles: 48/48 reference results matched; five new local tests passed. No exact normalized overlap with prior previews; semantic independence unproven. All 136 candidates review-only; existing grants and holdouts unchanged. No new BPE or weight training. Data not published; main, laptop and VPS unchanged. Rollback: revert code commit and remove the separate candidate archive. Next action: explicit owner decision on admission of checked candidates, additional explanation review, and plan for a unified corpus and BPE.
+
+---
+
 # 2026-12-25 — N3 v0.3.4: isolated science-v1 admission
 
 CI #1528 completed successfully. Owner approved the next step; scoped grant `owner-science-v1-train-2026-12-25` applied only to 320 original preview train records (SHA c8d05a4a3c22983679a23253db4bc2c6457e8803963d18145f570014b2dce1eb). Original 80 validation/test records remain ungranted. New isolated SQLite; Dataset Factory splits 240/40/40; BPE fit on train only, 799 tokens, max 8 tokens per train example (strong template effect, not production quality). Private data and weights are not published; main, laptop and VPS unchanged. Added 40 original bilingual conceptual seeds across 20 families, review-only. Six new local tests passed. Semantic independence unproven. Rollback: revert code commit; delete isolated dataset and copies if grant is revoked. Next action: independent review of 40 conceptual seeds and design more varied families for a unified corpus before training weights.
