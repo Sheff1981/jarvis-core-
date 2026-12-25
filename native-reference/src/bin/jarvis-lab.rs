@@ -376,6 +376,9 @@ fn dialogue_trial(epochs:usize)->io::Result<String>{
     dialogue_generalization(epochs,None)
 }
 fn dialogue_generalization(epochs:usize,output:Option<&std::path::Path>)->io::Result<String>{
+    train_cognitive(epochs,output,false)
+}
+fn train_cognitive(epochs:usize,output:Option<&std::path::Path>,unified:bool)->io::Result<String>{
     use jarvis_native_reference::generation::{generate_incremental,GenerationConfig};
     const B:usize=64*1024*1024;
     if !(1..=100).contains(&epochs){return Err(io::Error::other("Epochs must be 1..100"));}
@@ -383,13 +386,37 @@ fn dialogue_generalization(epochs:usize,output:Option<&std::path::Path>)->io::Re
     let train=include_str!("../../corpora/dialogue-ru-v2/train.tsv");
     let validation=include_str!("../../corpora/dialogue-ru-v2/validation.tsv");
     let test=include_str!("../../corpora/dialogue-ru-v2/test.tsv");
-    dialogue_corpus_check(train,validation,128)?;
-    dialogue_corpus_check(&format!("{}\n{}",train.trim_end(),validation.trim_end()),test,128)?;
+    let domains=[("knowledge",include_str!("../../corpora/knowledge-ru-v1/train.tsv"),include_str!("../../corpora/knowledge-ru-v1/test.tsv")),
+("reasoning",include_str!("../../corpora/reasoning-ru-v1/train.tsv"),include_str!("../../corpora/reasoning-ru-v1/test.tsv")),
+("math",include_str!("../../corpora/math-ru-v1/train.tsv"),include_str!("../../corpora/math-ru-v1/test.tsv")),
+("logic",include_str!("../../corpora/logic-ru-v1/train.tsv"),include_str!("../../corpora/logic-ru-v1/test.tsv")),
+("causal",include_str!("../../corpora/causal-ru-v1/train.tsv"),include_str!("../../corpora/causal-ru-v1/test.tsv")),
+("planning",include_str!("../../corpora/planning-ru-v1/train.tsv"),include_str!("../../corpora/planning-ru-v1/test.tsv")),
+("correction",include_str!("../../corpora/correction-ru-v1/train.tsv"),include_str!("../../corpora/correction-ru-v1/test.tsv"))];
+    let mut train_all=train.trim_end().to_owned();
+    let mut test_all=test.trim_end().to_owned();
+    if unified {
+        for (_,tr,te) in domains {
+            train_all.push('\n');train_all.push_str(tr.trim_end());
+            test_all.push('\n');test_all.push_str(te.trim_end());
+        }
+    }
+    let train=train_all.as_str();let test=test_all.as_str();
+    dialogue_corpus_check(train,validation,4096)?;
+    dialogue_corpus_check(&format!("{}\n{}",train.trim_end(),validation.trim_end()),test,4096)?;
     use jarvis_native_reference::tokenizer::{train_bpe,BpeTrainConfig,ByteBpe};
     let docs=train.lines().flat_map(|line|{let (q,a)=line.split_once('\t').unwrap();[q,a]});
-    let learned=train_bpe(docs,BpeTrainConfig{target_vocab:512,min_frequency:2,max_corpus_bytes:1024*1024,max_work:10_000_000},&AtomicBool::new(false)).map_err(err)?;
+    let learned=train_bpe(docs,BpeTrainConfig{target_vocab:512,min_frequency:2,max_corpus_bytes:1024*1024,max_work:if unified{100_000_000}else{10_000_000}},&AtomicBool::new(false)).map_err(err)?;
     let artifact=learned.tokenizer().map_err(err)?.to_artifact(B).map_err(err)?;
     let tok=ByteBpe::from_artifact(&artifact).map_err(err)?;
+    for data in [train,validation,test] {
+        for line in data.lines(){
+            let (q,a)=line.split_once('\t').unwrap();
+            let (ids,targets)=bpe_instruction(&tok,q,a,128).map_err(err)?;
+            let prefix=targets.iter().position(Option::is_some).unwrap()+1;
+            if prefix+48>128 || ids.len()+1-prefix>48{return Err(io::Error::other(format!("Example exceeds generation budget: {q}")));}
+        }
+    }
     let mut t=dialogue_trainer(tok.vocab_size()).map_err(err)?;
     let evaluate=|t:&jarvis_native_reference::training::FullModelTrainer,data:&str|->io::Result<f64>{
         let mut sum=0.;let mut count=0;
@@ -662,6 +689,10 @@ fn main()->io::Result<()>{
         if args.len()==5 && args[0]=="dialogue-resume"{
             let epochs=args[4].to_str().and_then(|s|s.parse::<usize>().ok()).ok_or_else(||io::Error::other("Invalid epochs"))?;
             println!("{}",dialogue_resume(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),std::path::Path::new(&args[3]),epochs)?);return Ok(());
+        }
+        if args.len()==3 && args[0]=="cognitive-save"{
+            let epochs=args[1].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
+            println!("{}",train_cognitive(epochs,Some(std::path::Path::new(&args[2])),true)?);return Ok(());
         }
         if args.len()==3 && args[0]=="dialogue-save"{
             let epochs=args[1].to_str().and_then(|s|s.parse::<usize>().ok()).ok_or_else(||io::Error::other("Invalid epochs"))?;
