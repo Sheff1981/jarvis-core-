@@ -163,3 +163,15 @@ Next action: prepare offline non-destructive N1 verification on fixtures without
 
 ---
 
+
+## Current checkpoint — 2026-12-25, 09:38 MSK
+
+- Reconciled three PDFs dated 2026-10-16, HEAD `3f2b1e7b10e7087064398c221d47670a64298f1e` and CI #1498 success (579 tests). Owner requested starting programming education without a paid server.
+- Master 4 / N3: original Python Foundations v1 course (20 lessons, 63 reference checks), integrated with existing DialogueCorpus and PythonPracticeRunner. Commit `3780911c44a31c7ba1617dc45b4d36000be91d4d`: `jarvis/programming_curriculum.py`, `jarvis/release_delivery.py`, `tests/test_programming_curriculum.py`, `docs/{ru,en}/PYTHON_ACADEMY_V1.md`.
+- Course SHA `53de8b85debd5be97d0c423f138cb20864eaaa6a6ad41569e3c0d35f8d394eac`. Temporary staging: 20 pending, 0 authorized; repeat import safe. Separate private set of 10 holdout tasks saved outside GitHub, SHA `d48f82c58b9669270bf687eb2a9cc765b8e2f9a3767ef2eee9d29bae6a212a08`. Reference solutions tested, not the model.
+- CI #1500 success Windows/Ubuntu, 583 tests each, profiles 127/26 files. Local 583 tests, no regression errors. main verified unchanged. Live database, laptop and VPS untouched, no spending.
+- No real Qwen/JARVIS run, weight changes or N3 closure; rights/privacy/content review, holdout and baseline required. Live N0/N1/N2 remain unaccepted.
+- Single next action: one-time acceptance of this exact course for strict export (rights, privacy, content).
+
+---
+

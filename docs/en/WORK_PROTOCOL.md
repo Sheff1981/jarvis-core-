@@ -30,3 +30,6 @@ Regression reference: 565 tests. Exact SHA, trusted manifest hash, separate data
 
 ## Master 4 / N2–N3 (2026-12-25)
 Regression reference: 579 tests. Explicitly permitted operator-reviewed data only, separated groups and trusted manifest; do not transfer private data, keep exports outside Git. Synthetic CI does not replace real corpus acceptance or baseline.
+
+## Python Academy (2026-12-25)
+Regression reference: 583 tests. Keep reference solutions, private holdout and model results separate. Explicit rights and review are required; do not execute untrusted model code with PythonPracticeRunner.
