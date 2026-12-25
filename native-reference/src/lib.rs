@@ -4,6 +4,8 @@ pub mod storage;
 pub mod backend;
 pub mod transformer;
 pub mod language;
+pub mod tokenizer;
+pub mod generation;
 const LIMIT: usize = 1 << 20;
 #[derive(Debug, PartialEq)]
 pub enum Error { Shape, Budget, NonFinite }
