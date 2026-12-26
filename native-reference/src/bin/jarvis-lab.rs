@@ -1747,7 +1747,7 @@ fn reading_prompt(row:ReadingRow<'_>)->String{
 fn reading_memorization_probe(tok:&ByteBpe,checkpoint:&[u8],train:&[ReadingRow<'_>])->io::Result<()>{
     use jarvis_native_reference::{corpus::TrainingWindow,training::{FullModelTrainer,LearningRateSchedule}};
     let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
-    let mut probe=FullModelTrainer::from_checkpoint(checkpoint,DIALOGUE_BUDGET).map_err(err)?;
+    let mut probe=FullModelTrainer::from_checkpoint(checkpoint,DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?;
     let initial_steps=probe.steps();
     let mut order:Vec<_>=train.iter().copied().collect();
     order.sort_by_key(|r|r.answer.len());
