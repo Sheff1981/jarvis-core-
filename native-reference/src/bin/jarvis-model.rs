@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use jarvis_native_reference::{parameters::{DecoderLayout,DType},memory_planner,checkpoint};
 use std::path::Path;
-const HELP:&str="jarvis-model plan <tiny|billion> <chunk-MiB>\njarvis-model init <tiny|billion> <chunk-MiB> <path> <seed>\njarvis-model verify <tiny|billion> <chunk-MiB> <path>\njarvis-model library-source-check <registry.tsv> <source-url>\njarvis-model library-import <registry.tsv> <docs> <meta> <file> <source-url> <author> <license> <language> <discipline>\njarvis-model library-acquire <registry.tsv> <originals> <metadata> <file> <source-url> <document-url> <author> <license> <language> <discipline> <retrieved-unix-seconds>\njarvis-model library-acquisition-audit <originals> <metadata> <max-entries>";
+const HELP:&str="jarvis-model plan <tiny|billion> <chunk-MiB>\njarvis-model init <tiny|billion> <chunk-MiB> <path> <seed>\njarvis-model verify <tiny|billion> <chunk-MiB> <path>\njarvis-model library-source-check <registry.tsv> <source-url>\njarvis-model library-import <registry.tsv> <docs> <meta> <file> <source-url> <author> <license> <language> <discipline>\njarvis-model library-acquire <registry.tsv> <originals> <metadata> <file> <source-url> <document-url> <author> <license> <language> <discipline> <retrieved-unix-seconds>\njarvis-model library-acquisition-audit <originals> <metadata> <max-entries>\njarvis-model library-import-acquired <registry> <docs> <meta> <lineage> <record> <originals>";
 fn run(args:&[String])->Result<(),String>{
     if args.len()==1 && args[0]=="--help"{println!("{HELP}");return Ok(());}
     if args.len()==3 && args[0]=="library-source-check"{
@@ -53,6 +53,27 @@ fn run(args:&[String])->Result<(),String>{
         let budget=args[3].parse::<usize>().map_err(|e|e.to_string())?;
         let audit=jarvis_native_reference::corpus::audit_acquisition_library(Path::new(&args[2]),Path::new(&args[1]),budget).map_err(|e|e.to_string())?;
         println!("PASS acquisition records={} originals={}",audit.records,audit.originals);
+        return Ok(());
+    }
+    if args.len()==7 && args[0]=="library-import-acquired"{
+        use std::io::Read;
+        use jarvis_native_reference::corpus::*;
+        let mut raw=String::new();
+        std::fs::File::open(&args[1]).map_err(|e|e.to_string())?.take(1024*1024+1).read_to_string(&mut raw).map_err(|e|e.to_string())?;
+        let registry=SourceRegistry::from_tsv(&raw).map_err(|e|e.to_string())?;
+        let record=Path::new(&args[5]);let originals=Path::new(&args[6]);
+        let m=audit_acquisition_record(record,originals).map_err(|e|e.to_string())?;
+        if !registry.allows(&m.source.source){return Err("source not approved".into());}
+        let mut corpus=DiskCorpus::open(Path::new(&args[2]),1024*1024,100000).map_err(|e|e.to_string())?;
+        let meta=Path::new(&args[3]);let lineage=Path::new(&args[4]);
+        if corpus.len().map_err(|e|e.to_string())?>0 || meta.exists(){audit_library(&corpus,meta).map_err(|e|e.to_string())?;}
+        import_acquisition_with_lineage(&mut corpus,meta,lineage,record,originals,&registry,|text|{
+            if quality_signals(text,1024*1024)?.alphabetic==0{return Err(std::io::Error::other("No alphabetic text"));}
+            Ok(())
+        }).map_err(|e|e.to_string())?;
+        let proof=store_acquisition_lineage(lineage,record,originals,1024*1024).map_err(|e|e.to_string())?;
+        if !verify_acquisition_lineage(&corpus,meta,&proof,record,originals).map_err(|e|e.to_string())?{return Err("Exact corpus membership not established".into());}
+        println!("PASS acquired corpus membership {}",proof.display());
         return Ok(());
     }
     let command=args.first().map(String::as_str).ok_or(HELP)?;
