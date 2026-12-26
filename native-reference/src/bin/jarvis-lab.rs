@@ -686,12 +686,42 @@ fn route(line:&str)->(&'static str,&'static str,String){
     }
 }
 type DialogueBundle=(ByteBpe,jarvis_native_reference::training::FullModelTrainer);
+// Explicit reading mode: no neural fallback when evidence is absent.
+fn reading_dialogue(q:&str)->Option<io::Result<String>>{
+    let rest=q.strip_prefix("Прочитай рассказ: ")?;
+    Some((||{
+        let (story,question)=rest.split_once("\nВопрос: ").ok_or_else(||io::Error::other("Expected story and question"))?;
+        if story.trim().is_empty() || question.trim().is_empty() || story.len()>4096 || question.len()>1024{return Err(io::Error::other("Invalid reading input"));}
+        Ok(match jarvis_native_reference::reading::answer(story,question){
+            Some(e)=>format!("Ответ: {}\nОснование: {}\nМетод: извлечение из текста (правила).",e.answer,e.sentence),
+            None=>"Не могу найти однозначный ответ в тексте.".into()
+        })
+    })())
+}
+#[cfg(test)]
+#[test]
+fn reading_dialogue_routes_without_weights(){
+    let q="Прочитай рассказ: Борис оставил папку на полке. Затем он вышел.\nВопрос: Где Борис оставил папку?";
+    let hex=q.as_bytes().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+    let (status,_,body)=chat_route(&format!("GET /api/chat/{hex} HTTP/1.1"),None);
+    assert_eq!(status,"200 OK");
+    assert!(body.contains("Ответ: На полке."));
+    assert!(body.contains("Основание: Борис оставил папку на полке."));
+    assert!(reading_dialogue("Прочитай рассказ: Кот спит.\nВопрос: Почему трактор шумит?").unwrap().unwrap().contains("Не могу"));
+    assert!(reading_dialogue("Прочитай рассказ: ").unwrap().is_err());
+    assert!(reading_dialogue("Привет").is_none());
+}
 fn chat_route(line:&str,bundle:Option<&DialogueBundle>)->(&'static str,&'static str,String){
     const KIND:&str="text/plain; charset=utf-8";
     if let Some(hex)=line.strip_prefix("GET /api/chat/").and_then(|s|s.strip_suffix(" HTTP/1.1")){
-        let Some((tok,t))=bundle else{return ("503 Service Unavailable",KIND,"Model not loaded".into());};
         if hex.is_empty() || hex.len()>2048 || hex.len()%2!=0 || !hex.bytes().all(|b|b.is_ascii_hexdigit()){return ("400 Bad Request",KIND,"Invalid prompt".into());}
         let q=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16)).collect::<Result<Vec<_>,_>>().ok().and_then(|b|String::from_utf8(b).ok());
+        if let Some(ref prompt)=q{
+            if let Some(result)=reading_dialogue(prompt){
+                return match result{Ok(a)=>("200 OK",KIND,a),Err(e)=>("400 Bad Request",KIND,e.to_string())};
+            }
+        }
+        let Some((tok,t))=bundle else{return ("503 Service Unavailable",KIND,"Model not loaded".into());};
         return match q{Some(q)=>match dialogue_answer(tok,t,&q){Ok(a)=>("200 OK",KIND,a),Err(e)=>("400 Bad Request",KIND,e.to_string())},None=>("400 Bad Request",KIND,"Invalid UTF-8".into())};
     }
     let (status,kind,mut body)=route(line);
