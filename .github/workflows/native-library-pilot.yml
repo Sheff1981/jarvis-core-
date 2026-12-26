@@ -19,6 +19,17 @@ jobs:
           mkdir -p pilot
           python3 tools/acquire_wikisource_pilot.py 'Как рубашка в поле выросла (Ушинский)' pilot/text.txt > pilot/metadata.json
           cat pilot/metadata.json
+      - name: Acquire additional independent candidates
+        run: |
+          python3 - <<'PY'
+          import subprocess, time, pathlib
+          titles = ["Дети в роще (Ушинский)", "Четыре желания (Ушинский)", "Ветер и солнце (Ушинский)", "Слепая лошадь (Ушинский)", "Лиса Патрикеевна (Ушинский)", "Пчёлы и мухи (Ушинский)", "Спор деревьев (Ушинский)", "Зима (Ушинский)", "Весна (Ушинский)"]
+          for i,title in enumerate(titles):
+              with pathlib.Path(f"pilot/candidate-{i}.json").open("w") as meta:
+                  result=subprocess.run(["python3","tools/acquire_wikisource_pilot.py",title,f"pilot/candidate-{i}.txt"],stdout=meta)
+              print(f"candidate {i}: exit={result.returncode}",flush=True)
+              time.sleep(1)
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
