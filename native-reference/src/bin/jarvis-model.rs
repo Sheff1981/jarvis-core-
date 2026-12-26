@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use jarvis_native_reference::{parameters::{DecoderLayout,DType},memory_planner,checkpoint};
 use std::path::Path;
-const HELP:&str="jarvis-model plan <tiny|billion> <chunk-MiB>\njarvis-model init <tiny|billion> <chunk-MiB> <path> <seed>\njarvis-model verify <tiny|billion> <chunk-MiB> <path>\njarvis-model library-source-check <registry.tsv> <source-url>";
+const HELP:&str="jarvis-model plan <tiny|billion> <chunk-MiB>\njarvis-model init <tiny|billion> <chunk-MiB> <path> <seed>\njarvis-model verify <tiny|billion> <chunk-MiB> <path>\njarvis-model library-source-check <registry.tsv> <source-url>\njarvis-model library-import <registry.tsv> <docs> <meta> <file> <source-url> <author> <license> <language> <discipline>";
 fn run(args:&[String])->Result<(),String>{
     if args.len()==1 && args[0]=="--help"{println!("{HELP}");return Ok(());}
     if args.len()==3 && args[0]=="library-source-check"{
@@ -12,6 +12,26 @@ fn run(args:&[String])->Result<(),String>{
         let registry=jarvis_native_reference::corpus::SourceRegistry::from_tsv(&registry).map_err(|e|e.to_string())?;
         if !registry.allows(&args[2]){return Err("source not approved".into());}
         println!("PASS source approved");
+        return Ok(());
+    }
+    if args.len()==10 && args[0]=="library-import"{
+        use std::io::Read;
+        use jarvis_native_reference::corpus::{DiskCorpus,SourceRegistry,Provenance,import_reviewed_batch,quality_signals,audit_library};
+        let mut registry=String::new();
+        std::fs::File::open(&args[1]).map_err(|e|e.to_string())?.take(1024*1024+1).read_to_string(&mut registry).map_err(|e|e.to_string())?;
+        let registry=SourceRegistry::from_tsv(&registry).map_err(|e|e.to_string())?;
+        if !registry.allows(&args[5]){return Err("source not approved".into());}
+        let mut corpus=DiskCorpus::open(Path::new(&args[2]),1024*1024,100000).map_err(|e|e.to_string())?;
+        let meta=Path::new(&args[3]);
+        if corpus.len().map_err(|e|e.to_string())?>0 || meta.exists(){audit_library(&corpus,meta).map_err(|e|e.to_string())?;}
+        let p=Provenance{source:args[5].clone(),author:args[6].clone(),license:args[7].clone(),language:args[8].clone(),discipline:args[9].clone()};
+        let stats=import_reviewed_batch(&mut corpus,meta,[(std::path::PathBuf::from(&args[4]),p)],1,&registry,|text|{
+            if quality_signals(text,1024*1024)?.alphabetic==0{return Err(std::io::Error::other("No alphabetic text"));}
+            Ok(())
+        },|_,status|{println!("{status}");Ok(())}).map_err(|e|e.to_string())?;
+        if stats.failed>0 || stats.empty>0{return Err("document not imported".into());}
+        let count=audit_library(&corpus,meta).map_err(|e|e.to_string())?;
+        println!("PASS library documents={count} accepted={} duplicates={}",stats.accepted,stats.duplicates);
         return Ok(());
     }
     let command=args.first().map(String::as_str).ok_or(HELP)?;
