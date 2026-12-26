@@ -650,15 +650,66 @@ fn knowledge_split_is_disjoint(){
     assert_eq!(dialogue_corpus_check(include_str!("../../corpora/knowledge-ru-v1/train.tsv"),include_str!("../../corpora/knowledge-ru-v1/test.tsv"),4096).unwrap(),(22,8));
 }
 
+// Greedy decoding constrained only by UTF-8 validity, never by expected answers.
+fn utf8_candidate(prefix:&[u8],piece:&[u8],last:bool)->bool{
+    let mut bytes=Vec::with_capacity(prefix.len()+piece.len());
+    bytes.extend_from_slice(prefix);bytes.extend_from_slice(piece);
+    match std::str::from_utf8(&bytes){
+        Ok(_)=>true,
+        Err(e)=>!last && e.error_len().is_none(),
+    }
+}
+#[test]
+fn utf8_candidate_regression(){
+    assert!(!utf8_candidate(&[],&[0x80],false));
+    assert!(utf8_candidate(&[],&[0xd0],false));
+    assert!(!utf8_candidate(&[],&[0xd0],true));
+    assert!(utf8_candidate(&[0xd0],&[0x90],true));
+    assert!(!utf8_candidate(&[0xd0],b"A",false));
+    assert!(!utf8_candidate(&[],&[0xed,0xa0,0x80],false));
+}
 fn dialogue_answer(tok:&ByteBpe,t:&jarvis_native_reference::training::FullModelTrainer,q:&str)->io::Result<String>{
-    use jarvis_native_reference::{generation::{generate_incremental,GenerationConfig},tokenizer::{BOS,USER,EOS,ASSISTANT}};
-    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    use jarvis_native_reference::{storage::Storage,tokenizer::{BOS,USER,EOS,ASSISTANT,is_special},Error};
+    let err=|e:Error|io::Error::other(format!("{e:?}"));
     if q.trim().is_empty() || q.len()>1024{return Err(io::Error::other("Invalid question"));}
     let mut ids=vec![BOS,USER];
     ids.extend(tok.encode(q,t.config().max_context.saturating_sub(52)).map_err(err)?);
     ids.extend([EOS,ASSISTANT]);
-    let g=t.with_model(|model|generate_incremental(model,&CpuReference,&ids,GenerationConfig{sampling:Sampling{temperature:0.,top_k:0,top_p:1.,seed:42},max_new_tokens:48,eos:Some(EOS),forbidden:&[256,258,259,260,261,262],budget:DIALOGUE_BUDGET},&AtomicBool::new(false))).map_err(err)?;
-    String::from_utf8(decode_dialogue_tokens(tok,g.generated()).map_err(err)?).map_err(io::Error::other)
+    let bytes=t.with_model(|model|{
+        if model.vocab_size()!=tok.vocab_size(){return Err(Error::Shape);}
+        let mut output=Vec::new();
+        let capacity=ids.len()+48;
+        let mut session=model.session(capacity,DIALOGUE_BUDGET)?;
+        for step in 0..48{
+            let mut logits=None;
+            while session.len()<ids.len(){
+                drop(logits.take());
+                logits=Some(session.step(&CpuReference,ids[session.len()])?);
+            }
+            let logits=logits.ok_or(Error::Shape)?;
+            let scores=match logits.storage(){Storage::F32(v)=>v,_=>return Err(Error::Shape)};
+            let mut best:Option<(usize,f32,Vec<u8>)>=None;
+            for (id,&score) in scores.iter().enumerate(){
+                if !score.is_finite(){return Err(Error::NonFinite);}
+                if best.as_ref().is_some_and(|(_,b,_)|score<=*b){continue;}
+                let piece=if id==EOS{
+                    if std::str::from_utf8(&output).is_err(){continue;}
+                    Vec::new()
+                }else{
+                    if is_special(id){continue;}
+                    let p=tok.decode_bytes(&[id],4096)?;
+                    if output.len()+p.len()>8192 || !utf8_candidate(&output,&p,step==47){continue;}
+                    p
+                };
+                best=Some((id,score,piece));
+            }
+            let (id,_,piece)=best.ok_or(Error::Shape)?;
+            if id==EOS{break;}
+            output.extend_from_slice(&piece);ids.push(id);
+        }
+        Ok(output)
+    }).map_err(err)?;
+    String::from_utf8(bytes).map_err(io::Error::other)
 }
 fn trial_epochs(line:&str)->Option<usize>{
     let n=line.strip_prefix("GET /api/dialogue-trial/")?.strip_suffix(" HTTP/1.1")?.parse::<usize>().ok()?;
