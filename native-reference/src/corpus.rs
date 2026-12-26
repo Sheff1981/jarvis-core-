@@ -697,3 +697,38 @@ mod registry_tests{
         assert!(SourceRegistry::from_tsv(&format!("{header}{}",row.replace("VERIFIED","UNVERIFIED"))).is_err());
     }
 }
+
+/// Bounded staging of authorized local UTF-8 originals, before normalization.
+pub struct StagedText {
+    pub text:String,
+    pub original_sha256:[u8;32],
+    pub original_bytes:usize,
+}
+pub fn stage_local_text(path:&std::path::Path,max_bytes:usize)->io::Result<StagedText>{
+    if max_bytes==0 || max_bytes>16*1024*1024{return Err(io::Error::other("Invalid staging budget"));}
+    if !std::fs::symlink_metadata(path)?.is_file(){return Err(io::Error::other("Not a regular source file"));}
+    let mut bytes=Vec::new();
+    std::fs::File::open(path)?.take(max_bytes as u64+1).read_to_end(&mut bytes)?;
+    if bytes.len()>max_bytes{return Err(io::Error::other("Staging budget exceeded"));}
+    let original_sha256=crate::training::checkpoint::sha256(&bytes);
+    let original_bytes=bytes.len();
+    let text=String::from_utf8(bytes).map_err(io::Error::other)?;
+    Ok(StagedText{text,original_sha256,original_bytes})
+}
+#[cfg(test)]
+mod staging_tests{
+    use super::*;
+    #[test]fn local_staging_preserves_original(){
+        let path=std::env::temp_dir().join(format!("jarvis-stage-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let raw="\u{feff}Наука\r\n";
+        std::fs::write(&path,raw).unwrap();
+        let staged=stage_local_text(&path,1024).unwrap();
+        assert_eq!(staged.text,raw);
+        assert_eq!(staged.original_bytes,raw.len());
+        assert_eq!(staged.original_sha256,crate::training::checkpoint::sha256(raw.as_bytes()));
+        assert!(stage_local_text(&path,1).is_err());
+        std::fs::write(&path,[0xff]).unwrap();
+        assert!(stage_local_text(&path,1024).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+}
