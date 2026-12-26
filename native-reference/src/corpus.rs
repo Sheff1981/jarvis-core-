@@ -380,6 +380,21 @@ pub fn visit_dataset(corpus:&DiskCorpus,metadata_root:&std::path::Path,seed:u64,
 #[cfg(test)]
 mod split_tests{
     use super::*;
+    #[test] fn normalized_duplicates_never_cross_splits(){
+        let variants=["Наука и техника"," НАУКА  И ТЕХНИКА ","Наука\r\nи\tтехника","наука и техника"];
+        for seed in 0..256 {
+            let expected=dataset_split(variants[0],seed,90,5).unwrap();
+            for text in variants {
+                assert_eq!(dataset_split(text,seed,90,5).unwrap(),expected);
+            }
+        }
+        let mut index=CorpusIndex::new(4096,16);
+        assert!(matches!(index.ingest(variants[0].as_bytes(),1024).unwrap(),Admission::Accepted(_)));
+        for text in &variants[1..] {
+            assert_eq!(index.ingest(text.as_bytes(),1024).unwrap(),Admission::Duplicate);
+        }
+        assert_eq!(index.len(),1);
+    }
     #[test] fn stable_and_normalized(){
         assert_eq!(dataset_split("Наука  и техника",42,90,5).unwrap(),dataset_split(" НАУКА\nИ ТЕХНИКА ",42,90,5).unwrap());
         assert!(dataset_split("x",42,95,5).is_err());
