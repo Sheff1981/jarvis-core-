@@ -794,6 +794,10 @@ mod acquisition_manifest_tests{
         assert!(matches!(import_acquisition_record(&mut corpus,&corpus_meta,&published,&originals_dir,&registry,|_|Ok(())).unwrap(),Admission::Accepted(_)));
         assert!(matches!(import_acquisition_record(&mut corpus,&corpus_meta,&published,&originals_dir,&registry,|_|Ok(())).unwrap(),Admission::Duplicate));
         assert_eq!(audit_library(&corpus,&corpus_meta).unwrap(),1);
+        let lineage=acquisition_lineage(&published,&originals_dir,1024).unwrap();
+        assert_eq!(lineage,acquisition_lineage(&published,&originals_dir,1024).unwrap());
+        assert_eq!(lineage.split('\t').count(),5);
+        assert!(acquisition_lineage(&published,&originals_dir,1).is_err());
         assert!(audit_acquisition_library(&metadata_dir,&originals_dir,0).is_err());
         std::fs::write(originals_dir.join("orphan.original"),b"orphan").unwrap();
         assert!(audit_acquisition_library(&metadata_dir,&originals_dir,10).is_err());
@@ -1026,4 +1030,21 @@ pub fn import_acquisition_record(corpus:&mut DiskCorpus,corpus_metadata:&std::pa
     let staged=stage_local_text(&originals.join(format!("{hash}.original")),m.original_bytes)?;
     if !m.verify_original(staged.text.as_bytes()){return Err(io::Error::other("Original changed during import"));}
     import_text_checked(corpus,corpus_metadata,staged.text.as_bytes(),m.source,quality)
+}
+
+/// Deterministic link from an acquisition record to its normalized document.
+/// This is a lineage proof, not an assertion that the document was trained on.
+pub fn acquisition_lineage(record:&std::path::Path,originals:&std::path::Path,max_document_bytes:usize)->io::Result<String>{
+    let m=audit_acquisition_record(record,originals)?;
+    let hash=m.original_sha256.iter().map(|b|format!("{b:02x}")).collect::<String>();
+    let staged=stage_local_text(&originals.join(format!("{hash}.original")),m.original_bytes)?;
+    if !m.verify_original(staged.text.as_bytes()){return Err(io::Error::other("Original changed during lineage verification"));}
+    let mut normalizer=CorpusIndex::new(usize::MAX,1);
+    let normalized=match normalizer.ingest(staged.text.as_bytes(),max_document_bytes)?{
+        Admission::Accepted(text)=>text,
+        _=>return Err(io::Error::other("No normalized document")),
+    };
+    let digest=crate::training::checkpoint::sha256(normalized.as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>();
+    let record_digest=crate::training::checkpoint::sha256(m.to_tsv()?.as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>();
+    Ok(format!("JRVLINEAGE1\t{record_digest}\t{hash}\t{digest}\t{}",normalized.len()))
 }
