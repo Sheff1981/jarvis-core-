@@ -1,0 +1,22 @@
+name: Native scale validation
+on:
+  push:
+    branches: [feature/native-model-init]
+    paths:
+      - native-reference/src/**
+      - .github/workflows/native-scale-validation.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate parameter layouts
+        working-directory: native-reference
+        run: cargo test --release --lib scale_ladder -- --nocapture
+      - name: Initialize and train scaled model
+        working-directory: native-reference
+        run: cargo test --release --bin jarvis-lab scaled_trainer -- --nocapture
