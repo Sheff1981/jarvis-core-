@@ -1744,19 +1744,25 @@ fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:
     let (p_old,g_old)=replay(&baseline)?;
     let (p_new,g_new)=replay(&restored)?;
     let mut exact=0;
+    let mut valid_utf8=0;
     for row in &test{
         // Important: generated answer, not teacher-forced loss.
         let generated=dialogue_answer(&tok,&restored,&reading_prompt(*row));
         let ok=generated.as_ref().is_ok_and(|s|s.trim()==row.answer);
+        if generated.is_ok(){valid_utf8+=1;}
         if ok{exact+=1;}
         println!("reading held-out question={} answer={} generated={} exact={ok}",row.question,row.answer,generated.unwrap_or_else(|e|format!("<INVALID: {e}>")));
     }
     println!("Reading held-out exact: {exact}/{}; held-out QA loss: {test_before:.6} -> {test_after:.6}; primer loss {p_old:.6} -> {p_new:.6}; grammar loss {g_old:.6} -> {g_new:.6}; chosen epoch {best_epoch}",test.len());
+    println!("Reading generation UTF-8 valid: {valid_utf8}/{}",test.len());
     if test_after>=test_before || p_new>p_old+0.25 || g_new>g_old+0.25{
         return Err(io::Error::other("Reading held-out or retention regression: new bundle NOT published"));
     }
-    // Preserve all intermediate results even if exact answers remain weak;
-    // exact is reported separately and never claimed as reading comprehension.
+    // A lower teacher-forced loss is insufficient evidence of comprehension.
+    // Require at least one exact generated answer on a held-out story to publish
+    // a reading-capable candidate; otherwise keep the previous grammar bundle.
+    if exact==0{return Err(io::Error::other("Zero held-out reading answers correct; trained candidate NOT published"));}
+    // Even a passing tiny evaluation is not a general reading comprehension guarantee.
     let artifact=tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?;
     save_dialogue_bundle(output,&artifact,&bytes)?;
     println!("PASS: reading continuation weights published; generated exact {exact}/{} (not necessarily comprehension)",test.len());
