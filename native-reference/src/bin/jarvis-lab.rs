@@ -806,21 +806,20 @@ mod foundation_tests{
 // Output is a new directory; COMPLETE is written only after held-out evaluation.
 // Requires exclusive access to the corpus and metadata until this command returns.
 fn library_pretrain(root:&std::path::Path,meta:&std::path::Path,output:&std::path::Path,epochs:usize)->io::Result<()>{
+    library_pretrain_start(root,meta,output,epochs,epochs)
+}
+fn library_pretrain_start(root:&std::path::Path,meta:&std::path::Path,output:&std::path::Path,epochs:usize,stop_after:usize)->io::Result<()>{
     use jarvis_native_reference::{
-        corpus::{DiskCorpus,DatasetSplit,LoaderStats,visit_dataset,write_token_dataset,load_training_batches},
+        corpus::{DiskCorpus,DatasetSplit,visit_dataset,write_token_dataset},
         tokenizer::{train_bpe,BpeTrainConfig,BpeStop},
-        training::{FullModelTrainer,LearningRateSchedule},
     };
-    use std::fs;
     const SEED:u64=42;
     const MAX_DOC:usize=64*1024;
     const MAX_TOKENS:usize=MAX_DOC+2;
     const MAX_CORPUS:usize=2*1024*1024;
     const MAX_TRAIN:usize=1024*1024;
-    const CONTEXT:usize=64;
-    const BATCH:usize=4;
     let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
-    if !(1..=100).contains(&epochs){return Err(io::Error::other("Epochs must be 1..100"));}
+    if !(1..=100).contains(&epochs) || !(1..=epochs).contains(&stop_after){return Err(io::Error::other("Epochs must be 1..100"));}
     if !root.is_dir() || !meta.is_dir(){return Err(io::Error::other("Existing corpus and metadata directories required"));}
     let corpus=DiskCorpus::open(root,MAX_DOC,10000)?;
     let mut train=Vec::new();
@@ -855,15 +854,65 @@ fn library_pretrain(root:&std::path::Path,meta:&std::path::Path,output:&std::pat
     let encoded=write_token_dataset(&mut snapshot,&corpus,meta,&tok,SEED,MAX_TOKENS)?;
     let dataset=snapshot.0;
     if encoded!=split || dataset.len()>16*1024*1024{return Err(io::Error::other("Dataset changed or exceeded snapshot budget"));}
+    run_library_pretrain(output,&dataset,&artifact,epochs,stop_after,None)
+}
+
+// Stable versioned run identity and bounded reads. Sources must not be modified concurrently.
+// Publication occurs in a fresh, exclusively owned output directory.
+fn library_digest(data:&[u8])->String{
+    jarvis_native_reference::training::checkpoint::sha256(data).iter().map(|b|format!("{b:02x}")).collect()
+}
+fn library_read(path:&std::path::Path,limit:usize)->io::Result<Vec<u8>>{
+    let mut bytes=Vec::new();
+    std::fs::File::open(path)?.take(limit as u64+1).read_to_end(&mut bytes)?;
+    if bytes.len()>limit{return Err(io::Error::other("Library artifact budget"));}
+    Ok(bytes)
+}
+fn library_publish(path:&std::path::Path,data:&[u8])->io::Result<()>{
+    let tmp=path.with_extension("pending");
+    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    file.write_all(data)?;file.sync_all()?;drop(file);
+    // Paths are unique within a newly created single-writer run directory.
+    if path.exists(){return Err(io::Error::other("Artifact already exists"));}
+    std::fs::rename(tmp,path)
+}
+fn library_pretrain_resume(source:&std::path::Path,output:&std::path::Path)->io::Result<()>{
+    if source.join("COMPLETE").exists(){return Err(io::Error::other("Run already completed"));}
+    let raw=library_read(&source.join("plan.txt"),1024)?;
+    let plan=std::str::from_utf8(&raw).map_err(io::Error::other)?;
+    let mut fields=plan.split_whitespace();
+    if fields.next()!=Some("JRVLIB01"){return Err(io::Error::other("Unsupported run plan"));}
+    let epochs=fields.next().ok_or_else(||io::Error::other("Missing epochs"))?.parse::<usize>().map_err(io::Error::other)?;
+    let dataset=library_read(&source.join("dataset.jrv"),16*1024*1024)?;
+    let artifact=library_read(&source.join("tokenizer.jrv"),DIALOGUE_BUDGET)?;
+    run_library_pretrain(output,&dataset,&artifact,epochs,epochs,Some(source))
+}
+
+fn run_library_pretrain(output:&std::path::Path,dataset:&[u8],artifact:&[u8],epochs:usize,stop_after:usize,source:Option<&std::path::Path>)->io::Result<()>{
+    use jarvis_native_reference::{
+        corpus::{DatasetSplit,LoaderStats,load_training_batches},
+        training::{FullModelTrainer,LearningRateSchedule},
+    };
+    use std::fs;
+    const SEED:u64=42;
+    const MAX_TOKENS:usize=64*1024+2;
+    const CONTEXT:usize=64;
+    const BATCH:usize=4;
+    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    if !(1..=100).contains(&epochs) || !(1..=epochs).contains(&stop_after){return Err(io::Error::other("Invalid epoch plan"));}
+    let tok=ByteBpe::from_artifact(artifact).map_err(err)?;
+    if tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?!=artifact{return Err(io::Error::other("Noncanonical tokenizer"));}
+    let plan=format!("JRVLIB01 {} {} {} 42 64 4 0.001 0.0001\n",epochs,library_digest(dataset),library_digest(artifact));
+    let plan_hash=library_digest(plan.as_bytes());
+    if let Some(src)=source{
+        if library_read(&src.join("plan.txt"),1024)?!=plan.as_bytes(){return Err(io::Error::other("Run identity mismatch"));}
+    }
     let scan=|kind,emit:&mut dyn FnMut(&[jarvis_native_reference::corpus::TrainingWindow])->io::Result<()>|->io::Result<LoaderStats>{
-        load_training_batches(&dataset[..],&tok,kind,MAX_TOKENS,CONTEXT,BATCH,CONTEXT*BATCH,emit)
+        load_training_batches(dataset,&tok,kind,MAX_TOKENS,CONTEXT,BATCH,CONTEXT*BATCH,emit)
     };
     let train_stats=scan(DatasetSplit::Train,&mut |_|Ok(()))?;
     let validation_stats=scan(DatasetSplit::Validation,&mut |_|Ok(()))?;
     let test_stats=scan(DatasetSplit::Test,&mut |_|Ok(()))?;
-    if train_stats.documents!=split.train || validation_stats.documents!=split.validation || test_stats.documents!=split.test{
-        return Err(io::Error::other("Dataset count mismatch"));
-    }
     let total_steps=train_stats.batches.checked_mul(epochs as u64).ok_or_else(||io::Error::other("Step count overflow"))?;
     let schedule=LearningRateSchedule{peak:0.001,minimum:0.0001,warmup_steps:(total_steps/10).min(total_steps.saturating_sub(1)),total_steps};
     schedule.rate(1).map_err(err)?;
@@ -883,12 +932,56 @@ fn library_pretrain(root:&std::path::Path,meta:&std::path::Path,output:&std::pat
         Ok(loss)
     };
     let baseline=evaluate(&trainer,DatasetSplit::Validation,&validation_stats)?;
-    fs::create_dir(output)?;
-    fs::write(output.join("tokenizer.jrv"),&artifact)?;
-    fs::write(output.join("dataset.jrv"),&dataset)?;
-    let mut report=format!("seed={SEED}\nparameters={}\nvocab={}\ntrain_documents={}\nvalidation_documents={}\ntest_documents={}\ntrain_targets_per_epoch={}\nupdates_per_epoch={}\nplanned_updates={}\npeak_lr={}\nminimum_lr={}\nwarmup_steps={}\nvalidation_baseline={baseline:.9}\n",trainer.parameter_count(),tok.vocab_size(),split.train,split.validation,split.test,train_stats.targets,train_stats.batches,total_steps,schedule.peak,schedule.minimum,schedule.warmup_steps);
+    let mut report=format!("seed={SEED}\nparameters={}\nvocab={}\ntrain_documents={}\nvalidation_documents={}\ntest_documents={}\ntrain_targets_per_epoch={}\nupdates_per_epoch={}\nplanned_updates={}\npeak_lr={}\nminimum_lr={}\nwarmup_steps={}\nvalidation_baseline={baseline:.9}\n",trainer.parameter_count(),tok.vocab_size(),train_stats.documents,validation_stats.documents,test_stats.documents,train_stats.targets,train_stats.batches,total_steps,schedule.peak,schedule.minimum,schedule.warmup_steps);
     let mut best:Option<(f64,usize)>=None;
-    for epoch in 1..=epochs{
+    let mut completed=0usize;
+    let record_line=|epoch,train_loss:f64,loss:f64|format!("epoch={epoch} updates={} train_loss={train_loss:.9} validation_loss={loss:.9} validation_ppl={:.9}\n",train_stats.batches*epoch as u64,loss.exp());
+    let record=|epoch,bytes:&[u8],train_loss:f64,loss:f64|format!("JRVEP01 {epoch} {plan_hash} {} {:016x} {:016x}\n",library_digest(bytes),train_loss.to_bits(),loss.to_bits());
+    if let Some(src)=source{
+        let mut gap=false;
+        for epoch in 1..=epochs{
+            let marker=src.join(format!("epoch-{epoch:04}.record"));
+            if !marker.exists(){gap=true;continue;}
+            if gap{return Err(io::Error::other("Noncontiguous committed epochs"));}
+            let raw=library_read(&marker,1024)?;
+            let info=std::str::from_utf8(&raw).map_err(io::Error::other)?;
+            let items:Vec<_>=info.split_whitespace().collect();
+            if items.len()!=6{return Err(io::Error::other("Invalid epoch record"));}
+            let train_loss=f64::from_bits(u64::from_str_radix(items[4],16).map_err(io::Error::other)?);
+            let loss=f64::from_bits(u64::from_str_radix(items[5],16).map_err(io::Error::other)?);
+            let name=format!("epoch-{epoch:04}.jrv");
+            let path=src.join(&name);
+            let bytes=library_read(&path,DIALOGUE_BUDGET)?;
+            if !train_loss.is_finite() || !loss.is_finite() || raw!=record(epoch,&bytes,train_loss,loss).as_bytes(){
+                return Err(io::Error::other("Epoch record integrity mismatch"));
+            }
+            let (restored_tok,restored)=load_dialogue_bundle(&path)?;
+            let step=train_stats.batches*epoch as u64;
+            if restored_tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?!=artifact || restored.steps()!=step
+                || restored.optimizer_config().learning_rate.to_bits()!=schedule.rate(step).map_err(err)?.to_bits()
+                || evaluate(&restored,DatasetSplit::Validation,&validation_stats)?.to_bits()!=loss.to_bits(){
+                return Err(io::Error::other("Resume checkpoint mismatch"));
+            }
+            report.push_str(&record_line(epoch,train_loss,loss));
+            if best.map_or(true,|(previous,_)|loss<previous){best=Some((loss,epoch));}
+            trainer=restored;
+            completed=epoch;
+        }
+    }
+    fs::create_dir(output)?;
+    library_publish(&output.join("tokenizer.jrv"),artifact)?;
+    library_publish(&output.join("dataset.jrv"),dataset)?;
+    library_publish(&output.join("plan.txt"),plan.as_bytes())?;
+    if let Some(src)=source{
+        // Re-read only after validating the entire committed prefix. Source must be immutable.
+        for epoch in 1..=completed{
+            let name=format!("epoch-{epoch:04}.jrv");
+            let marker=format!("epoch-{epoch:04}.record");
+            library_publish(&output.join(&name),&library_read(&src.join(&name),DIALOGUE_BUDGET)?)?;
+            library_publish(&output.join(&marker),&library_read(&src.join(&marker),1024)?)?;
+        }
+    }
+    for epoch in completed+1..=stop_after{
         let mut loss_sum=0.0;
         let mut targets=0u64;
         let stats=scan(DatasetSplit::Train,&mut |batch|{
@@ -904,11 +997,18 @@ fn library_pretrain(root:&std::path::Path,meta:&std::path::Path,output:&std::pat
         let loss=evaluate(&trainer,DatasetSplit::Validation,&validation_stats)?;
         let path=output.join(format!("epoch-{epoch:04}.jrv"));
         let weights=trainer.checkpoint_bytes(DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?;
-        save_dialogue_bundle(&path,&artifact,&weights)?;
-        let line=format!("epoch={epoch} updates={} train_loss={train_loss:.9} validation_loss={loss:.9} validation_ppl={:.9}\n",trainer.steps(),loss.exp());
+        save_dialogue_bundle(&path,artifact,&weights)?;
+        let bytes=library_read(&path,DIALOGUE_BUDGET)?;
+        library_publish(&output.join(format!("epoch-{epoch:04}.record")),record(epoch,&bytes,train_loss,loss).as_bytes())?;
+        let line=record_line(epoch,train_loss,loss);
         print!("{line}");
         report.push_str(&line);
         if best.map_or(true,|(previous,_)|loss<previous){best=Some((loss,epoch));}
+    }
+    if stop_after<epochs{
+        library_publish(&output.join("partial-report.txt"),report.as_bytes())?;
+        println!("PAUSED: committed epoch {stop_after} of {epochs}");
+        return Ok(());
     }
     let (best_loss,best_epoch)=best.ok_or_else(||io::Error::other("Missing checkpoint"))?;
     drop(trainer);
@@ -920,8 +1020,8 @@ fn library_pretrain(root:&std::path::Path,meta:&std::path::Path,output:&std::pat
     if restored_loss.to_bits()!=best_loss.to_bits(){return Err(io::Error::other("Restored validation mismatch"));}
     let test_loss=evaluate(&restored,DatasetSplit::Test,&test_stats)?;
     report.push_str(&format!("best_epoch={best_epoch}\nbest_validation_loss={best_loss:.9}\ntest_loss={test_loss:.9}\ntest_ppl={:.9}\n",test_loss.exp()));
-    fs::write(output.join("report.txt"),&report)?;
-    fs::write(output.join("COMPLETE"),b"JARVIS library pretraining completed\n")?;
+    library_publish(&output.join("report.txt"),report.as_bytes())?;
+    library_publish(&output.join("COMPLETE"),b"JARVIS library pretraining completed\n")?;
     println!("{report}");
     Ok(())
 }
@@ -958,6 +1058,29 @@ fn library_pretrain_end_to_end(){
     assert!(report.contains("test_loss="));
     assert_eq!(load_dialogue_bundle(&run.join("epoch-0001.jrv")).unwrap().1.steps(),1);
     assert!(library_pretrain(&docs,&meta,&run,1).is_err());
+    // Full training versus a planned pause/resume with the same original schedule.
+    let full=root.join("full");let paused=root.join("paused");let resumed=root.join("resumed");
+    library_pretrain(&docs,&meta,&full,2).unwrap();
+    library_pretrain_start(&docs,&meta,&paused,2,1).unwrap();
+    assert!(!paused.join("COMPLETE").exists());
+    assert!(!std::fs::read_to_string(paused.join("partial-report.txt")).unwrap().contains("test_loss="));
+    let checkpoint=std::fs::read(paused.join("epoch-0001.jrv")).unwrap();
+    // An orphaned uncommitted checkpoint must be ignored, not loaded.
+    std::fs::write(paused.join("epoch-0002.jrv"),b"incomplete").unwrap();
+    library_pretrain_resume(&paused,&resumed).unwrap();
+    assert_eq!(std::fs::read(full.join("epoch-0002.jrv")).unwrap(),std::fs::read(resumed.join("epoch-0002.jrv")).unwrap());
+    assert_eq!(std::fs::read(full.join("report.txt")).unwrap(),std::fs::read(resumed.join("report.txt")).unwrap());
+    assert_eq!(std::fs::read(paused.join("epoch-0001.jrv")).unwrap(),checkpoint);
+    assert!(!paused.join("COMPLETE").exists());
+    assert!(library_pretrain_resume(&full,&root.join("already-complete")).is_err());
+    let mut damaged=checkpoint;damaged[0]^=1;
+    std::fs::write(paused.join("epoch-0001.jrv"),damaged).unwrap();
+    let rejected=root.join("rejected");
+    assert!(library_pretrain_resume(&paused,&rejected).is_err());
+    assert!(!rejected.exists());
+    let mut data=std::fs::read(paused.join("dataset.jrv")).unwrap();data[0]^=1;
+    std::fs::write(paused.join("dataset.jrv"),data).unwrap();
+    assert!(library_pretrain_resume(&paused,&root.join("bad-data")).is_err());
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -965,6 +1088,14 @@ fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     let bundle=if args.len()==2 && args[0]=="dialogue-serve"{Some(load_dialogue_bundle(std::path::Path::new(&args[1]))?)}else{None};
     if !args.is_empty() && bundle.is_none(){
+        if args.len()==3 && args[0]=="library-pretrain-resume"{
+            return library_pretrain_resume(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]));
+        }
+        if args.len()==6 && args[0]=="library-pretrain-pause"{
+            let epochs=args[4].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
+            let stop=args[5].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
+            return library_pretrain_start(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),std::path::Path::new(&args[3]),epochs,stop);
+        }
         if args.len()==5 && args[0]=="library-pretrain"{
             let epochs=args[4].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
             return library_pretrain(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),std::path::Path::new(&args[3]),epochs);
@@ -1042,7 +1173,7 @@ fn main()->io::Result<()>{
             println!("{}",trained_generate(std::path::Path::new(&args[1]),prompt)?);return Ok(());
         }
         if args.len()==3 && args[0]=="train-resume"{println!("{}",resume_training(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?);return Ok(()); }
-        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [library-pretrain DOCS META NEW_DIR EPOCHS | train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
+        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [library-pretrain DOCS META NEW_DIR EPOCHS | library-pretrain-pause DOCS META NEW_DIR EPOCHS STOP_AFTER | library-pretrain-resume OLD_RUN NEW_DIR | train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
         let report=training_experiment(Some(std::path::Path::new(&args[1]))).map_err(|e|io::Error::other(format!("{e:?}")))?;
         println!("{report}");return Ok(());
     }
