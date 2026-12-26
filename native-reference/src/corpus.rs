@@ -196,11 +196,16 @@ mod provenance_tests{
  /// document publication; a failed import removes its newly created sidecar.
  /// Single writer only; interrupted imports require reconciliation.
 pub fn import_text(corpus:&mut DiskCorpus,metadata_root:&std::path::Path,reader:impl Read,provenance:Provenance)->io::Result<Admission>{
+    import_text_checked(corpus,metadata_root,reader,provenance,|_|Ok(()))
+}
+/// Optional quality gate runs on normalized text before any persistent write.
+pub fn import_text_checked(corpus:&mut DiskCorpus,metadata_root:&std::path::Path,reader:impl Read,provenance:Provenance,check:impl FnOnce(&str)->io::Result<()>)->io::Result<Admission>{
     use std::io::Write;
     let mut normalizer=CorpusIndex::new(usize::MAX,1);
     let text=match normalizer.ingest(reader,corpus.max_document_bytes)?{
         Admission::Accepted(s)=>s,other=>return Ok(other)
     };
+    check(&text)?;
     let manifest=DocumentManifest::new(&text,provenance)?;
     std::fs::create_dir_all(metadata_root)?;
     if !std::fs::symlink_metadata(metadata_root)?.is_dir() || std::fs::canonicalize(metadata_root)?==std::fs::canonicalize(&corpus.root)?{
@@ -224,6 +229,12 @@ mod import_tests{
         let mut corpus=DiskCorpus::open(&root.join("docs"),1024,10).unwrap();
         let meta=root.join("meta");
         let p=Provenance{source:"local:science".into(),author:"Author".into(),license:"CC0-1.0".into(),language:"ru".into(),discipline:"science".into()};
+        assert!(import_text_checked(&mut corpus,&meta,"123 !!!".as_bytes(),p.clone(),|text|{
+            if quality_signals(text,1024)?.alphabetic==0{return Err(io::Error::other("No letters"));}
+            Ok(())
+        }).is_err());
+        assert_eq!(corpus.len().unwrap(),0);
+        assert!(!meta.exists());
         assert_eq!(import_text(&mut corpus,&meta,"Наука".as_bytes(),p.clone()).unwrap(),Admission::Accepted("Наука".into()));
         assert_eq!(import_text(&mut corpus,&meta," НАУКА ".as_bytes(),p).unwrap(),Admission::Duplicate);
         assert_eq!(std::fs::read_dir(&meta).unwrap().count(),1);
