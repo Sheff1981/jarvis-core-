@@ -789,6 +789,11 @@ mod acquisition_manifest_tests{
         assert!(commit_acquisition(&metadata_dir,&originals_dir,&m,b"wrong").is_err());
         assert!(commit_acquisition(&originals_dir,&originals_dir,&m,raw.as_bytes()).is_err());
         assert_eq!(audit_acquisition_library(&metadata_dir,&originals_dir,10).unwrap(),AcquisitionAudit{records:1,originals:1});
+        let mut corpus=DiskCorpus::open(&root.join("training-docs"),1024,10).unwrap();
+        let corpus_meta=root.join("training-meta");
+        assert!(matches!(import_acquisition_record(&mut corpus,&corpus_meta,&published,&originals_dir,&registry,|_|Ok(())).unwrap(),Admission::Accepted(_)));
+        assert!(matches!(import_acquisition_record(&mut corpus,&corpus_meta,&published,&originals_dir,&registry,|_|Ok(())).unwrap(),Admission::Duplicate));
+        assert_eq!(audit_library(&corpus,&corpus_meta).unwrap(),1);
         assert!(audit_acquisition_library(&metadata_dir,&originals_dir,0).is_err());
         std::fs::write(originals_dir.join("orphan.original"),b"orphan").unwrap();
         assert!(audit_acquisition_library(&metadata_dir,&originals_dir,10).is_err());
@@ -1010,4 +1015,15 @@ fn publish_acquisition_file(path:&std::path::Path,bytes:&[u8])->io::Result<()>{
     #[cfg(unix)]
     std::fs::File::open(path.parent().ok_or_else(||io::Error::other("Missing parent"))?)?.sync_all()?;
     Ok(())
+}
+
+/// Import one verified acquisition into the existing normalized training corpus.
+/// The acquisition record remains immutable and retains full original provenance.
+pub fn import_acquisition_record(corpus:&mut DiskCorpus,corpus_metadata:&std::path::Path,record:&std::path::Path,originals:&std::path::Path,registry:&SourceRegistry,quality:impl FnOnce(&str)->io::Result<()>)->io::Result<Admission>{
+    let m=audit_acquisition_record(record,originals)?;
+    if !registry.allows(&m.source.source){return Err(io::Error::other("Source not approved"));}
+    let hash=m.original_sha256.iter().map(|b|format!("{b:02x}")).collect::<String>();
+    let staged=stage_local_text(&originals.join(format!("{hash}.original")),m.original_bytes)?;
+    if !m.verify_original(staged.text.as_bytes()){return Err(io::Error::other("Original changed during import"));}
+    import_text_checked(corpus,corpus_metadata,staged.text.as_bytes(),m.source,quality)
 }
