@@ -161,7 +161,8 @@ pub struct DocumentManifest {
     pub provenance:Provenance,pub bytes:u64,pub sha256:[u8;32],
 }
 impl DocumentManifest {
-    pub fn new(text:&str,provenance:Provenance)->io::Result<Self>{
+    pub fn new(text:&str,mut provenance:Provenance)->io::Result<Self>{
+        if provenance.author.trim().is_empty(){provenance.author="UNKNOWN".into();}
         for field in [&provenance.source,&provenance.author,&provenance.license,&provenance.language,&provenance.discipline]{
             if field.trim().is_empty() || field.len()>4096 || field.chars().any(char::is_control){
                 return Err(io::Error::other("Invalid provenance field"));
@@ -187,6 +188,11 @@ mod provenance_tests{
         let m=DocumentManifest::new("abc",provenance()).unwrap();
         assert!(m.verify("abc"));assert!(!m.verify("abd"));
         assert!(m.to_tsv().contains("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        for author in ["","  ","UNKNOWN","Аноним","Коллектив авторов","Автор А"]{
+            let mut p=provenance();p.author=author.into();
+            let m=DocumentManifest::new("abc",p).unwrap();
+            assert_eq!(m.provenance.author,if author.trim().is_empty(){"UNKNOWN"}else{author});
+        }
         let mut p=provenance();p.license.clear();
         assert!(DocumentManifest::new("abc",p).is_err());
     }
@@ -748,7 +754,7 @@ impl AcquisitionManifest {
             || retrieved_unix_seconds==0 || staged.original_bytes==0 {
             return Err(io::Error::other("Invalid acquisition provenance"));
         }
-        DocumentManifest::new(&staged.text,source.clone())?;
+        let source=DocumentManifest::new(&staged.text,source)?.provenance;
         if staged.original_bytes!=staged.text.len() || staged.original_sha256!=crate::training::checkpoint::sha256(staged.text.as_bytes()){
             return Err(io::Error::other("Staged original integrity mismatch"));
         }
