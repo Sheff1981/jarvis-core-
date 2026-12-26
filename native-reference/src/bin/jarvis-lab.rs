@@ -1823,6 +1823,29 @@ fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:
     // Require at least one exact generated answer on a held-out story to publish
     // a reading-capable candidate; otherwise keep the previous grammar bundle.
     if exact==0{return Err(io::Error::other("Zero held-out reading answers correct; trained candidate NOT published"));}
+    // Counterfactual evaluation, independent of the training templates and stories.
+    // Both answers must be correct, not merely different.
+    let mut pairs_correct=0usize;
+    for (name,verb,objects) in [
+        ("Григорий","увидел",["парусник","самолёт"]),
+        ("Людмила","принесла",["корзину","газету"]),
+        ("Степан","потерял",["билет","кошелёк"])
+    ]{
+        let mut pair_ok=true;
+        for object in objects{
+            let prompt=format!("Прочитай рассказ: На рассвете {name} {verb} {object}. День был ясным.\nВопрос: Что {name} {verb}?");
+            let mut chars=object.chars();
+            let expected=format!("{}{}.",chars.next().unwrap().to_uppercase(),chars.as_str());
+            let generated=dialogue_answer(&tok,&restored,&prompt);
+            let ok=generated.as_ref().is_ok_and(|s|s.trim()==expected);
+            pair_ok &= ok;
+            println!("Context contrast: expected={expected} generated={generated:?} exact={ok}");
+        }
+        if pair_ok{pairs_correct+=1;}
+    }
+    println!("Context contrast pairs correct: {pairs_correct}/3");
+    if pairs_correct==0{return Err(io::Error::other("No complete context contrast pair correct; original retained"));}
+
     // Even a passing tiny evaluation is not a general reading comprehension guarantee.
     let artifact=tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?;
     save_dialogue_bundle(output,&artifact,&bytes)?;
