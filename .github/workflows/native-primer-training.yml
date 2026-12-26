@@ -1,0 +1,32 @@
+name: Native Russian primer training
+on:
+  pull_request:
+    paths:
+      - 'native-reference/src/bin/jarvis-lab.rs'
+      - 'native-reference/src/training.rs'
+      - 'native-reference/corpora/primer-ru-v1/**'
+      - '.github/workflows/native-primer-training.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  primer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - name: Train five-stage Russian primer and verify held-out improvement
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p primer-output
+          cargo +stable run --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- primer-train 2 "$PWD/primer-output/primer.jrv" | tee primer-output/report.txt
+          sha256sum primer-output/primer.jrv > primer-output/SHA256.txt
+          cp native-reference/corpora/primer-ru-v1/primer.tsv primer-output/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-russian-primer-experimental
+          path: primer-output/
+          if-no-files-found: error
+          retention-days: 14
