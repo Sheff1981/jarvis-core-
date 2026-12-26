@@ -1432,7 +1432,7 @@ fn creator_integrate(input:&std::path::Path,output:&std::path::Path,epochs:usize
     let mut rng=initial_step.wrapping_add(42).max(1);
     let mut rejected=0usize;
     for epoch in 1..=epochs{
-        let before=t.checkpoint_bytes(DIALOGUE_BUDGET).map_err(err)?;
+        let before=t.checkpoint_bytes(DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?;
         let mut rows:Vec<&TrainingWindow>=old_rows.iter().chain(old_rows.iter()).chain(new_rows.iter()).collect();
         for i in (1..rows.len()).rev(){
             rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;
@@ -1460,7 +1460,7 @@ fn creator_integrate(input:&std::path::Path,output:&std::path::Path,epochs:usize
         }
         let rollback=general>old_valid_base+TOLERANCE || replay>old_train_base+TOLERANCE;
         if rollback {
-            t=FullModelTrainer::from_checkpoint(&before,DIALOGUE_BUDGET).map_err(err)?;
+            t=FullModelTrainer::from_checkpoint(&before,DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?;
             rejected+=1;
         }
         println!("personalize epoch={epoch} general_val={general:.6} replay={replay:.6} creator_val={creator:.6} selected={candidate} rollback={rollback} rejected={rejected}");
