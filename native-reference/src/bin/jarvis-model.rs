@@ -84,6 +84,23 @@ mod tests{
         assert!(run(&args(&["library-source-check",p,"https://example.org/"])).is_err());
         std::fs::remove_file(path).unwrap();
     }
+    #[test]fn library_import_cli(){
+        let root=std::env::temp_dir().join(format!("jarvis-import-cli-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let registry=root.join("registry.tsv");let docs=root.join("docs");let meta=root.join("meta");let input=root.join("input.txt");
+        std::fs::write(&registry,"id\turl\tlanguage_hint\tdiscipline_hint\tlicense_status\treview_status\tadmission\ntest\thttps://example.org/\tru\tscience\tVERIFIED\tAPPROVED\tALLOW\n").unwrap();
+        std::fs::write(&input,"Наука изучает мир").unwrap();
+        let command=|source:&str|args(&["library-import",registry.to_str().unwrap(),docs.to_str().unwrap(),meta.to_str().unwrap(),input.to_str().unwrap(),source,"Test","CC0-1.0","ru","science"]);
+        assert!(run(&command("https://unknown.example/")).is_err());
+        assert!(!docs.exists());
+        assert!(run(&command("https://example.org/")).is_ok());
+        assert!(run(&command("https://example.org/")).is_ok());
+        std::fs::write(&input,"123 !!!").unwrap();
+        assert!(run(&command("https://example.org/")).is_err());
+        let corpus=jarvis_native_reference::corpus::DiskCorpus::open(&docs,1024*1024,100000).unwrap();
+        assert_eq!(jarvis_native_reference::corpus::audit_library(&corpus,&meta).unwrap(),1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]fn plans(){for profile in ["tiny","billion"]{assert!(run(&args(&["plan",profile,"48"])).is_ok());}}
     #[test]fn rejects(){for s in [&["plan","tiny","0"][..],&["plan","bad","1"],&["init","tiny","1"],&["plan","tiny","65"]]{assert!(run(&args(s)).is_err());}}
 }
