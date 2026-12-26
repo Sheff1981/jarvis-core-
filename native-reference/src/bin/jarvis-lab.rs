@@ -711,10 +711,11 @@ fn dialogue_answer(tok:&ByteBpe,t:&jarvis_native_reference::training::FullModelT
     }).map_err(err)?;
     String::from_utf8(bytes).map_err(io::Error::other)
 }
-fn prose_continue(tok:&ByteBpe,t:&jarvis_native_reference::training::FullModelTrainer,q:&str)->io::Result<String>{
+fn prose_continue(tok:&ByteBpe,t:&jarvis_native_reference::training::FullModelTrainer,q:&str,top_k:usize,temperature:f64,mut seed:u64)->io::Result<String>{
     use jarvis_native_reference::{storage::Storage,tokenizer::{BOS,EOS,is_special},Error};
     let err=|e:Error|io::Error::other(format!("{e:?}"));
     if q.trim().is_empty() || q.len()>1024{return Err(io::Error::other("Invalid question"));}
+    if top_k==0 || !temperature.is_finite() || temperature<=0.0{return Err(io::Error::other("Invalid sampling configuration"));}
     let mut ids=vec![BOS];
     ids.extend(tok.encode(q,t.config().max_context.saturating_sub(52)).map_err(err)?);
     let bytes=t.with_model(|model|{
@@ -730,10 +731,9 @@ fn prose_continue(tok:&ByteBpe,t:&jarvis_native_reference::training::FullModelTr
             }
             let logits=logits.ok_or(Error::Shape)?;
             let scores=match logits.storage(){Storage::F32(v)=>v,_=>return Err(Error::Shape)};
-            let mut best:Option<(usize,f32,Vec<u8>)>=None;
+            let mut candidates:Vec<(usize,f32,Vec<u8>)>=Vec::new();
             for (id,&score) in scores.iter().enumerate(){
                 if !score.is_finite(){return Err(Error::NonFinite);}
-                if best.as_ref().is_some_and(|(_,b,_)|score<=*b){continue;}
                 let piece=if id==EOS{
                     if std::str::from_utf8(&output).is_err(){continue;}
                     Vec::new()
@@ -743,9 +743,17 @@ fn prose_continue(tok:&ByteBpe,t:&jarvis_native_reference::training::FullModelTr
                     if output.len()+p.len()>8192 || !utf8_candidate(&output,&p,step==47){continue;}
                     p
                 };
-                best=Some((id,score,piece));
+                candidates.push((id,score,piece));
             }
-            let (id,_,piece)=best.ok_or(Error::Shape)?;
+            candidates.sort_by(|a,b|b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            candidates.truncate(top_k);
+            let max=candidates.first().ok_or(Error::Shape)?.1 as f64;
+            let weights=candidates.iter().map(|c|((c.1 as f64-max)/temperature).exp()).collect::<Vec<_>>();
+            seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mut draw=((seed>>11) as f64 / 9007199254740992.0)*weights.iter().sum::<f64>();
+            let mut chosen=candidates.len()-1;
+            for (i,w) in weights.iter().enumerate(){if draw<*w{chosen=i;break;}draw-=*w;}
+            let (id,_,piece)=candidates.swap_remove(chosen);
             if id==EOS{break;}
             output.extend_from_slice(&piece);ids.push(id);
         }
@@ -1388,8 +1396,11 @@ fn original_ru_pilot_end_to_end(){
     let mut samples=String::new();
     for prompt in ["Математика изучает","Робот использует","Научный эксперимент","Земля вращается"]{
         for (stage,model) in [("initial",&initial),("epoch1",&first),("epoch2",&second)]{
-            let answer=prose_continue(&tok,model,prompt).unwrap();
-            samples.push_str(&format!("{stage}\t{prompt}\t{answer:?}\n"));
+            for (mode,k,temp) in [("greedy",1,1.0),("top-k-20",20,0.8),("top-k-50",50,1.0)]{
+                let answer=prose_continue(&tok,model,prompt,k,temp,42).unwrap();
+                assert_eq!(answer,prose_continue(&tok,model,prompt,k,temp,42).unwrap());
+                samples.push_str(&format!("{stage}\t{mode}\t{prompt}\t{answer:?}\n"));
+            }
         }
     }
     println!("{samples}");
