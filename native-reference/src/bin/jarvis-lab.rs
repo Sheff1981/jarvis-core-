@@ -401,6 +401,26 @@ mod dialogue_bpe_regression {
         println!("JARVIS_10M_RUSSIAN parameters={} loss_before={} loss_after={}",trainer.parameter_count(),before.loss,after.loss);
     }
     #[test]
+    fn scaled_trainer_checkpoint_resume(){
+        use jarvis_native_reference::training::FullModelTrainer;
+        let budget=768*1024*1024;
+        let mut trainer=scaled_trainer(DecoderLayout::PILOT_10M,256*1024*1024).unwrap();
+        let ids=[256,65,66,67];
+        let targets=[Some(65),Some(66),Some(67),Some(257)];
+        trainer.step(&ids,&targets,budget).unwrap();
+        let checkpoint=trainer.checkpoint_bytes(budget).unwrap();
+        let mut restored=FullModelTrainer::from_checkpoint(&checkpoint,budget).unwrap();
+        assert_eq!(restored.parameter_count(),10_130_304);
+        assert_eq!(restored.steps(),1);
+        assert_eq!(restored.checkpoint_bytes(budget).unwrap(),checkpoint);
+        drop(checkpoint);
+        trainer.step(&ids,&targets,budget).unwrap();
+        restored.step(&ids,&targets,budget).unwrap();
+        assert_eq!(restored.steps(),2);
+        assert_eq!(trainer.checkpoint_bytes(budget).unwrap(),restored.checkpoint_bytes(budget).unwrap());
+        println!("JARVIS_10M_RESUME exact checkpoint parity at step 2");
+    }
+    #[test]
     fn terminal_eos_is_not_text(){
         use jarvis_native_reference::tokenizer::{EOS,USER};
         let tok=ByteBpe::new(&[]).unwrap();
