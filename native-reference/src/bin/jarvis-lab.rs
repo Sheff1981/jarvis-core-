@@ -1769,22 +1769,34 @@ fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:
     let (primer_base,grammar_base)=replay(&trainer)?;
     let mut best=None;let mut best_val=qa_base;let mut best_epoch=0;
     for epoch in 1..=epochs{
-        // SFT for answers; replay literacy and grammar to limit forgetting.
-        let schedule=jarvis_native_reference::training::LearningRateSchedule{peak:0.0001,minimum:0.0001,warmup_steps:0,total_steps:1};
-        let mut windows:Vec<jarvis_native_reference::corpus::TrainingWindow>=Vec::new();
+        // Separate answer-only updates from dense language replay: otherwise
+        // long replay windows dominate token-weighted batch gradients.
+        let qa_schedule=jarvis_native_reference::training::LearningRateSchedule{peak:0.0003,minimum:0.0003,warmup_steps:0,total_steps:1};
+        let replay_schedule=jarvis_native_reference::training::LearningRateSchedule{peak:0.0001,minimum:0.0001,warmup_steps:0,total_steps:1};
+        let mut supervised=Vec::new();
         for (ids,targets) in &train_rows{
-            windows.push(jarvis_native_reference::corpus::TrainingWindow{inputs:ids.clone(),targets:targets.clone()});
+            supervised.push(jarvis_native_reference::corpus::TrainingWindow{inputs:ids.clone(),targets:targets.clone()});
         }
+        let mut replay_windows=Vec::new();
         for &(_,doc) in primer[0].iter().chain(grammar[0].iter()){
             pretrain_windows(&tok,doc,|ids,targets|{
-                windows.push(jarvis_native_reference::corpus::TrainingWindow{inputs:ids.to_vec(),targets:targets.to_vec()});Ok(())
+                replay_windows.push(jarvis_native_reference::corpus::TrainingWindow{inputs:ids.to_vec(),targets:targets.to_vec()});Ok(())
             })?;
         }
         let mut rng=73u64.wrapping_add(epoch as u64);
-        for i in (1..windows.len()).rev(){rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;windows.swap(i,(rng%(i as u64+1)) as usize);}
-        for batch in windows.chunks(4){
-            trainer.step_batch_scheduled(batch,schedule,DIALOGUE_BUDGET).map_err(err)?;
+        for windows in [&mut supervised,&mut replay_windows]{
+            for i in (1..windows.len()).rev(){rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;windows.swap(i,(rng%(i as u64+1)) as usize);}
         }
+        let mut qa_batches=supervised.chunks(4);
+        let mut replay_batches=replay_windows.chunks(4);
+        let mut qa_updates=0;let mut replay_updates=0;
+        loop{
+            let q=qa_batches.next();let r=replay_batches.next();
+            if q.is_none() && r.is_none(){break;}
+            if let Some(batch)=q{trainer.step_batch_scheduled(batch,qa_schedule,DIALOGUE_BUDGET).map_err(err)?;qa_updates+=1;}
+            if let Some(batch)=r{trainer.step_batch_scheduled(batch,replay_schedule,DIALOGUE_BUDGET).map_err(err)?;replay_updates+=1;}
+        }
+        println!("Reading balanced updates: QA={qa_updates} replay={replay_updates}");
         let val=eval(&trainer,&val_rows)?;
         let (p,g)=replay(&trainer)?;
         println!("reading epoch={epoch} updates={} validation_qa_loss={val:.6} primer_loss={p:.6} grammar_loss={g:.6}",trainer.steps());
