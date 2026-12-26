@@ -2386,6 +2386,10 @@ fn main()->io::Result<()>{
             let stop=args[5].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
             return library_pretrain_start(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),std::path::Path::new(&args[3]),epochs,stop);
         }
+        if args.len()==5 && args[0]=="library-pretrain-10m"{
+            let epochs=args[4].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
+            return library_pretrain_start_scaled(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),std::path::Path::new(&args[3]),epochs,epochs,16,None,true);
+        }
         if args.len()==5 && args[0]=="library-pretrain"{
             let epochs=args[4].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
             return library_pretrain(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),std::path::Path::new(&args[3]),epochs);
@@ -2463,7 +2467,7 @@ fn main()->io::Result<()>{
             println!("{}",trained_generate(std::path::Path::new(&args[1]),prompt)?);return Ok(());
         }
         if args.len()==3 && args[0]=="train-resume"{println!("{}",resume_training(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?);return Ok(()); }
-        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [reading-evidence | reading-train GRAMMAR_BUNDLE OUTPUT EPOCHS | grammar-train PRIMER_BUNDLE OUTPUT EPOCHS | primer-train EPOCHS_PER_STAGE OUTPUT | creator-integrate INPUT OUTPUT EPOCHS | creator-train EPOCHS OUTPUT | creator-chat BUNDLE | library-pretrain DOCS META NEW_DIR EPOCHS | library-pretrain-pause DOCS META NEW_DIR EPOCHS STOP_AFTER | library-pretrain-resume OLD_RUN NEW_DIR [INTERVAL] | library-pretrain-steps DOCS META NEW_DIR EPOCHS INTERVAL STOP_STEP_OR_0 | train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
+        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [reading-evidence | reading-train GRAMMAR_BUNDLE OUTPUT EPOCHS | grammar-train PRIMER_BUNDLE OUTPUT EPOCHS | primer-train EPOCHS_PER_STAGE OUTPUT | creator-integrate INPUT OUTPUT EPOCHS | creator-train EPOCHS OUTPUT | creator-chat BUNDLE | library-pretrain DOCS META NEW_DIR EPOCHS | library-pretrain-10m DOCS META NEW_DIR EPOCHS | library-pretrain-pause DOCS META NEW_DIR EPOCHS STOP_AFTER | library-pretrain-resume OLD_RUN NEW_DIR [INTERVAL] | library-pretrain-steps DOCS META NEW_DIR EPOCHS INTERVAL STOP_STEP_OR_0 | train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
         let report=training_experiment(Some(std::path::Path::new(&args[1]))).map_err(|e|io::Error::other(format!("{e:?}")))?;
         println!("{report}");return Ok(());
     }
