@@ -1877,6 +1877,20 @@ fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:
     let test_after=eval(&restored,&test_rows)?;
     let (p_old,g_old)=replay(&baseline)?;
     let (p_new,g_new)=replay(&restored)?;
+    // Diagnose memorization separately from generalization, using identical
+    // autoregressive decoding on original training and validation examples.
+    for (split,rows) in [("train",&train),("validation",&valid)]{
+        let mut correct=0usize;
+        let mut nonempty=0usize;
+        for row in rows{
+            let generated=dialogue_answer(&tok,&restored,&reading_prompt(*row));
+            let ok=generated.as_ref().is_ok_and(|s|s.trim()==row.answer);
+            correct+=usize::from(ok);
+            nonempty+=usize::from(generated.as_ref().is_ok_and(|s|!s.trim().is_empty()));
+            println!("Reading diagnostic {split}: question={} expected={} generated={generated:?} exact={ok}",row.question,row.answer);
+        }
+        println!("Reading diagnostic {split}: exact={correct}/{} nonempty={nonempty}/{} (not held-out evidence)",rows.len(),rows.len());
+    }
     // Separate diagnostic counts: exact-answer pass/fail must remain strict,
     // but UTF-8 fragments and incorrect predictions need to be observable.
     let mut exact=0;
