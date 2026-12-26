@@ -1424,14 +1424,16 @@ fn creator_integrate(input:&std::path::Path,output:&std::path::Path,epochs:usize
     let new_valid_base=loss(&t,&new_valid)?;
     // Constant low learning rate, with the original AdamW moments and step
     // counter retained. Schedule is indexed by global, not local steps.
-    let schedule=LearningRateSchedule{peak:0.00005,minimum:0.00005,warmup_steps:0,total_steps:1};
+    
     let mut best_loss=new_valid_base;
     let mut best_score=f64::INFINITY;
     let mut best=None;
     let mut chosen_epoch=0;
     let mut rng=initial_step.wrapping_add(42).max(1);
     let mut rejected=0usize;
+    let mut rate=0.00005;
     for epoch in 1..=epochs{
+        let schedule=LearningRateSchedule{peak:rate,minimum:rate,warmup_steps:0,total_steps:1};
         let before=t.checkpoint_bytes(DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?;
         let mut rows:Vec<&TrainingWindow>=old_rows.iter().chain(old_rows.iter()).chain(new_rows.iter()).collect();
         for i in (1..rows.len()).rev(){
@@ -1462,8 +1464,9 @@ fn creator_integrate(input:&std::path::Path,output:&std::path::Path,epochs:usize
         if rollback {
             t=FullModelTrainer::from_checkpoint(&before,DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?;
             rejected+=1;
+            rate=(rate*0.5).max(0.000001);
         }
-        println!("personalize epoch={epoch} general_val={general:.6} replay={replay:.6} creator_val={creator:.6} selected={candidate} rollback={rollback} rejected={rejected}");
+        println!("personalize epoch={epoch} general_val={general:.6} replay={replay:.6} creator_val={creator:.6} selected={candidate} rollback={rollback} rejected={rejected} next_rate={rate:.8}");
     }
     let bytes=best.ok_or_else(||io::Error::other("No checkpoint met creator and general validation gates; original unchanged"))?;
     drop(t);
