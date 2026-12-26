@@ -741,12 +741,20 @@ fn prose_continue(tok:&ByteBpe,t:&jarvis_native_reference::training::FullModelTr
                     if is_special(id){continue;}
                     let p=tok.decode_bytes(&[id],4096)?;
                     if output.len()+p.len()>8192 || !utf8_candidate(&output,&p,step==47){continue;}
+                    // Reserve enough remaining token slots to complete any UTF-8 scalar.
+                    if step>=45 && std::str::from_utf8(&[output.as_slice(),p.as_slice()].concat()).is_err(){continue;}
                     p
                 };
                 candidates.push((id,score,piece));
             }
             candidates.sort_by(|a,b|b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
             candidates.truncate(top_k);
+            if candidates.is_empty(){
+                // A sampled incomplete byte sequence may have no legal continuation.
+                // Preserve the last complete UTF-8 prefix, never fabricate text.
+                if let Err(e)=std::str::from_utf8(&output){output.truncate(e.valid_up_to());}
+                break;
+            }
             let max=candidates.first().ok_or(Error::Shape)?.1 as f64;
             let weights=candidates.iter().map(|c|((c.1 as f64-max)/temperature).exp()).collect::<Vec<_>>();
             seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
