@@ -4,6 +4,7 @@ on:
     branches: [feature/native-model-init]
     paths:
       - tools/acquire_wikisource_pilot.py
+      - tools/discover_wikisource_pilot.py
       - .github/workflows/native-library-pilot.yml
   workflow_dispatch:
 permissions:
@@ -30,6 +31,13 @@ jobs:
               print(f"candidate {i}: exit={result.returncode}",flush=True)
               time.sleep(1)
           PY
+      - name: Discover canonical titles
+        run: |
+          for query in 'Филипок Толстой' 'Косточка Толстой' 'Акула Толстой' 'Крылов Квартет' 'Крылов Слон и Моська' 'Ушинский Спор деревьев'; do
+            echo "$query"
+            python3 tools/discover_wikisource_pilot.py "$query" | tee -a pilot/discovery.jsonl
+            sleep 1
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
