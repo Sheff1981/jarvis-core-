@@ -1285,6 +1285,13 @@ fn library_pretrain_end_to_end(){
     let rejected=root.join("rejected-batch");
     assert!(library_pretrain_resume(&partial,&rejected).is_err());
     assert!(!rejected.exists());
+    if let Some(destination)=std::env::var_os("JARVIS_SMOKE_EXPORT"){
+        let destination=std::path::PathBuf::from(destination);
+        std::fs::create_dir(&destination).unwrap();
+        for name in ["epoch-0002.jrv","tokenizer.jrv","dataset.jrv","report.txt","COMPLETE"]{
+            std::fs::copy(whole.join(name),destination.join(name)).unwrap();
+        }
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 
