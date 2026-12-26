@@ -324,10 +324,13 @@ fn bpe_instruction(tok:&ByteBpe,q:&str,a:&str,limit:usize)->Result<(Vec<usize>,V
     Ok((ids,targets))
 }
 fn dialogue_trainer(vocab:usize)->Result<jarvis_native_reference::training::FullModelTrainer,jarvis_native_reference::Error>{
+    scaled_trainer(DecoderLayout{vocab:vocab as u64,hidden:64,heads:4,layers:4,ff:256},64*1024*1024)
+}
+fn scaled_trainer(layout:DecoderLayout,budget:usize)->Result<jarvis_native_reference::training::FullModelTrainer,jarvis_native_reference::Error>{
     use jarvis_native_reference::{training::{FullModelTrainer,AdamWConfig},language::ModelConfig,transformer::BlockConfig,storage::Tensor,tensor::Shape,initializer::{fill_decoder},Error};
-    const B:usize=64*1024*1024;
-    let layout=DecoderLayout{vocab:vocab as u64,hidden:64,heads:4,layers:4,ff:256};
-    let reg=layout.registry(DType::F32,B as u64).map_err(|_|Error::Shape)?;
+    let b=budget;
+    if layout.adamw_persistent_bytes().map_err(|_|Error::Budget)?>b as u64{return Err(Error::Budget);}
+    let reg=layout.registry(DType::F32,b as u64).map_err(|_|Error::Shape)?;
     let mut names=vec!["embedding".to_string()];
     for i in 0..layout.layers {
         for role in ["attention_norm","q","k","v","o","ffn_norm","gate","up","down"] {
@@ -341,9 +344,9 @@ fn dialogue_trainer(vocab:usize)->Result<jarvis_native_reference::training::Full
         let mut v=vec![0.;p.elements as usize];
         fill_decoder(&reg,&name,42,0,&mut v).map_err(|_|Error::Shape)?;
         let dims=p.shape.iter().map(|&x|x as usize).collect::<Vec<_>>();
-        weights.push(Tensor::from_f32(Shape::new(&dims)?,v,B)?);
+        weights.push(Tensor::from_f32(Shape::new(&dims)?,v,b)?);
     }
-    let trainer=FullModelTrainer::new(ModelConfig{block:BlockConfig{heads:4,epsilon:1e-5},max_context:512},weights,AdamWConfig{learning_rate:0.001,beta1:0.9,beta2:0.999,epsilon:1e-8,weight_decay:0.,clip_norm:Some(1.)},B)?;
+    let trainer=FullModelTrainer::new(ModelConfig{block:BlockConfig{heads:layout.heads as usize,epsilon:1e-5},max_context:512},weights,AdamWConfig{learning_rate:0.001,beta1:0.9,beta2:0.999,epsilon:1e-8,weight_decay:0.,clip_norm:Some(1.)},b)?;
     Ok(trainer)
 }
 fn decode_dialogue_tokens(tok:&ByteBpe,ids:&[usize])->Result<Vec<u8>,jarvis_native_reference::Error>{
@@ -353,6 +356,15 @@ fn decode_dialogue_tokens(tok:&ByteBpe,ids:&[usize])->Result<Vec<u8>,jarvis_nati
 #[cfg(test)]
 mod dialogue_bpe_regression {
     use super::*;
+    #[test]
+    fn scaled_trainer_initialization(){
+        use jarvis_native_reference::Error;
+        let layout=DecoderLayout::PILOT_10M;
+        assert!(matches!(scaled_trainer(layout,64*1024*1024),Err(Error::Budget)));
+        let trainer=scaled_trainer(layout,256*1024*1024).unwrap();
+        assert_eq!(trainer.parameter_count(),10_130_304);
+        assert_eq!(trainer.steps(),0);
+    }
     #[test]
     fn terminal_eos_is_not_text(){
         use jarvis_native_reference::tokenizer::{EOS,USER};
