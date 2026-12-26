@@ -780,9 +780,12 @@ mod acquisition_manifest_tests{
         assert_eq!(std::fs::read(&path).unwrap(),raw.as_bytes());
         let metadata=store_acquisition_metadata(&root,&m,raw.as_bytes()).unwrap();
         assert_eq!(std::fs::read_to_string(&metadata).unwrap(),m.to_tsv().unwrap());
+        assert_eq!(audit_acquisition_record(&metadata,&root).unwrap().to_tsv().unwrap(),m.to_tsv().unwrap());
+        assert!(AcquisitionManifest::from_tsv("invalid").is_err());
         assert_eq!(store_acquisition_metadata(&root,&m,raw.as_bytes()).unwrap(),metadata);
         assert!(store_acquisition_metadata(&root,&m,b"wrong").is_err());
         std::fs::write(&metadata,b"corrupt").unwrap();
+        assert!(audit_acquisition_record(&metadata,&root).is_err());
         assert!(store_acquisition_metadata(&root,&m,raw.as_bytes()).is_err());
         assert_eq!(store_acquisition_original(&root,&m,raw.as_bytes()).unwrap(),path);
         assert!(store_acquisition_original(&root,&m,b"wrong").is_err());
@@ -856,4 +859,38 @@ pub fn store_acquisition_metadata(root:&std::path::Path,manifest:&AcquisitionMan
         Err(e)=>return Err(e),
     }
     Ok(path)
+}
+
+impl AcquisitionManifest {
+    pub fn from_tsv(record:&str)->io::Result<Self>{
+        if record.len()>32768{return Err(io::Error::other("Acquisition record too large"));}
+        let f:Vec<_>=record.split('\t').collect();
+        if f.len()!=10 || f[0]!="JRVACQ1" || f[2].len()!=64 || !f[2].bytes().all(|b|b.is_ascii_hexdigit()){
+            return Err(io::Error::other("Invalid acquisition record"));
+        }
+        let original_bytes=f[1].parse::<usize>().map_err(io::Error::other)?;
+        let retrieved_unix_seconds=f[3].parse::<u64>().map_err(io::Error::other)?;
+        if original_bytes==0 || original_bytes>16*1024*1024 || retrieved_unix_seconds==0 || !f[9].starts_with("https://") || f[9].chars().any(char::is_whitespace){
+            return Err(io::Error::other("Invalid acquisition identity"));
+        }
+        let mut original_sha256=[0u8;32];
+        for (i,b) in original_sha256.iter_mut().enumerate(){*b=u8::from_str_radix(&f[2][2*i..2*i+2],16).map_err(io::Error::other)?;}
+        let m=Self{source:Provenance{source:f[4].into(),author:f[5].into(),license:f[6].into(),language:f[7].into(),discipline:f[8].into()},document_url:f[9].into(),retrieved_unix_seconds,original_bytes,original_sha256};
+        if m.to_tsv()?!=record{return Err(io::Error::other("Noncanonical acquisition record"));}
+        Ok(m)
+    }
+}
+/// Audit a stored metadata record and its corresponding original.
+pub fn audit_acquisition_record(metadata:&std::path::Path,originals:&std::path::Path)->io::Result<AcquisitionManifest>{
+    if !std::fs::symlink_metadata(metadata)?.is_file(){return Err(io::Error::other("Invalid metadata file"));}
+    let mut record=String::new();
+    std::fs::File::open(metadata)?.take(32769).read_to_string(&mut record)?;
+    let m=AcquisitionManifest::from_tsv(&record)?;
+    let hash=crate::training::checkpoint::sha256(record.as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>();
+    if metadata.file_name().and_then(|n|n.to_str())!=Some(format!("{hash}.acq.tsv").as_str()){return Err(io::Error::other("Metadata digest mismatch"));}
+    let hash=m.original_sha256.iter().map(|b|format!("{b:02x}")).collect::<String>();
+    let path=originals.join(format!("{hash}.original"));
+    let staged=stage_local_text(&path,m.original_bytes)?;
+    if !m.verify_original(staged.text.as_bytes()){return Err(io::Error::other("Original digest mismatch"));}
+    Ok(m)
 }
