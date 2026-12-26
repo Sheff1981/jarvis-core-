@@ -1,0 +1,7 @@
+id	url	language_hint	discipline_hint	license_status	review_status	admission
+ru-wikipedia	https://dumps.wikimedia.org/ruwiki/	ru	general	UNVERIFIED	PENDING	DENY
+ru-wikisource	https://ru.wikisource.org/	ru	literature	UNVERIFIED	PENDING	DENY
+ru-wikibooks	https://ru.wikibooks.org/	ru	education	UNVERIFIED	PENDING	DENY
+openstax	https://openstax.org/	en	science	UNVERIFIED	PENDING	DENY
+rus-imperia	https://rus-imperia.ru/	ru	history	UNVERIFIED	PENDING	DENY
+fineweb2	https://huggingface.co/datasets/HuggingFaceFW/fineweb-2	multilingual	general	UNVERIFIED	PENDING	DENY
