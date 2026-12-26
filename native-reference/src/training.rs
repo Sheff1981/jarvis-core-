@@ -1103,6 +1103,30 @@ mod tests{
         assert_eq!(opt.steps(),1);
     }
 
+    #[test] fn adamw_multistep_scalar_oracle(){
+        let c=AdamWConfig{learning_rate:0.01,beta1:0.9,beta2:0.999,
+            epsilon:1e-8,weight_decay:0.1,clip_norm:None};
+        let mut w=t(&[1],&[2.]);
+        let mut opt=AdamW::new(w.shape().clone(),c,16).unwrap();
+        // Independent closed-form moment sums, including zero and reversed gradients.
+        let history=[3.0_f32,-2.0,0.0,1.0,-4.0];
+        let mut expected=2.0_f32;
+        for (i,&g) in history.iter().enumerate(){
+            let n=(i+1) as i32;
+            let m:f64=history[..=i].iter().enumerate().map(|(j,&x)|
+                0.1*0.9_f64.powi((i-j) as i32)*x as f64).sum();
+            let v:f64=history[..=i].iter().enumerate().map(|(j,&x)|
+                0.001*0.999_f64.powi((i-j) as i32)*(x as f64).powi(2)).sum();
+            expected=(expected as f64*0.999-0.01*(m/(1.0-0.9_f64.powi(n)))/
+                ((v/(1.0-0.999_f64.powi(n))).sqrt()+1e-8)) as f32;
+            w=opt.update(&w,&t(&[1],&[g]),20).unwrap();
+            close(f32_values(&w).unwrap()[0] as f64,expected as f64,1e-6);
+            close(opt.first[0],m,1e-12);
+            close(opt.second[0],v,1e-12);
+            assert_eq!(opt.steps(),(i+1) as u64);
+        }
+    }
+
     #[test] fn adamw_transaction_and_budget(){
         let w=t(&[1],&[f32::MAX]);let g=t(&[1],&[1.]);
         let mut opt=AdamW::new(w.shape().clone(),AdamWConfig{learning_rate:1e308,weight_decay:1e308,..config()},16).unwrap();
