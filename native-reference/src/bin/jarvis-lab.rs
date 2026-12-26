@@ -1709,7 +1709,22 @@ fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:
         }
         Ok(encoded)
     };
-    let train_rows=qa(&train)?;
+    // Additional synthetic extraction curriculum: disjoint from evaluation stories.
+    // Vary both the object and its location, so a fixed answer cannot solve all examples.
+    let mut train_rows=qa(&train)?;
+    for (name,object,place) in [
+        ("Антон","блокнот","на столе"),("Елена","телефон","на полке"),
+        ("Игорь","фонарик","в шкафу"),("Тамара","пакет","в коридоре"),
+        ("Олег","компас","в рюкзаке"),("Наталья","альбом","на диване"),
+        ("Виктор","конверт","в кабинете"),("Софья","пенал","на парте")
+    ]{
+        let story=format!("{name}: предмет — {object}, место — {place}.");
+        for (question,answer) in [("Какой предмет указан?",object),("Какое место указано?",place)]{
+            let prompt=format!("Прочитай рассказ: {story}\nВопрос: {question}");
+            train_rows.push(bpe_instruction(&tok,&prompt,answer,trainer.config().max_context).map_err(err)?);
+        }
+    }
+    println!("Reading supervised examples including extraction curriculum: {}",train_rows.len());
     let val_rows=qa(&valid)?;
     let test_rows=qa(&test)?;
     let eval=|t:&FullModelTrainer,rows:&[(Vec<usize>,Vec<Option<usize>>)]|->io::Result<f64>{
