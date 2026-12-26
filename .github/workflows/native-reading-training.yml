@@ -1,0 +1,38 @@
+name: Native Russian reading comprehension
+on:
+  pull_request:
+    paths:
+      - 'native-reference/src/bin/jarvis-lab.rs'
+      - 'native-reference/corpora/reading-ru-v1/**'
+      - 'native-reference/corpora/grammar-ru-v1/**'
+      - 'native-reference/corpora/primer-ru-v1/**'
+      - '.github/workflows/native-reading-training.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reading:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - name: Validate independent story splits
+        run: cargo +stable test --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab reading_corpus_is_disjoint
+      - name: Primer to grammar to reading, all native Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p reading-output
+          cargo +stable run --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- primer-train 2 "$PWD/reading-output/primer.jrv" | tee reading-output/primer.log
+          cargo +stable run --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- grammar-train "$PWD/reading-output/primer.jrv" "$PWD/reading-output/grammar.jrv" 2 | tee reading-output/grammar.log
+          cargo +stable run --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- reading-train "$PWD/reading-output/grammar.jrv" "$PWD/reading-output/reading.jrv" 6 | tee reading-output/reading.log
+          sha256sum reading-output/*.jrv > reading-output/SHA256.txt
+          cp native-reference/corpora/reading-ru-v1/reading.tsv reading-output/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jarvis-reading-experimental
+          path: reading-output/
+          if-no-files-found: warn
+          retention-days: 14

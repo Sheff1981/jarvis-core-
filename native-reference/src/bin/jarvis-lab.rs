@@ -1635,10 +1635,150 @@ fn grammar_corpus_is_complete_and_disjoint(){
     assert!(grammar_splits("train\t1\t").is_err());
 }
 
+
+const READING:&str=include_str!("../../corpora/reading-ru-v1/reading.tsv");
+#[derive(Clone,Copy)]
+struct ReadingRow<'a>{story:&'a str,question:&'a str,answer:&'a str}
+fn reading_splits(data:&str)->io::Result<[Vec<ReadingRow<'_>>;3]>{
+    let mut groups:[Vec<ReadingRow<'_>>;3]=std::array::from_fn(|_|Vec::new());
+    let mut seen=std::collections::BTreeSet::new();
+    for line in data.lines().filter(|l|!l.trim().is_empty() && !l.starts_with('#')){
+        let mut p=line.split('\t');
+        let split=match p.next(){Some("train")=>0,Some("validation")=>1,Some("test")=>2,_=>return Err(io::Error::other("Reading split"))};
+        let story=p.next().ok_or_else(||io::Error::other("Reading story"))?;
+        let question=p.next().ok_or_else(||io::Error::other("Reading question"))?;
+        let answer=p.next().ok_or_else(||io::Error::other("Reading answer"))?;
+        if p.next().is_some() || [story,question,answer].iter().any(|s|s.trim().is_empty() || s.len()>1024 || s.chars().any(char::is_control)){
+            return Err(io::Error::other("Malformed reading record"));
+        }
+        let normalized=story.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        if !seen.insert(normalized){return Err(io::Error::other("Story leakage across splits"));}
+        groups[split].push(ReadingRow{story,question,answer});
+    }
+    if groups.iter().any(|g|g.is_empty()){return Err(io::Error::other("Missing reading split"));}
+    Ok(groups)
+}
+fn reading_prompt(row:ReadingRow<'_>)->String{
+    format!("Прочитай рассказ: {}\nВопрос: {}",row.story,row.question)
+}
+fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:usize)->io::Result<()>{
+    use jarvis_native_reference::training::FullModelTrainer;
+    if !(1..=12).contains(&epochs) || output.exists(){return Err(io::Error::other("Reading epochs/output invalid"));}
+    let (tok,mut trainer)=load_dialogue_bundle(grammar_bundle)?;
+    let [train,valid,test]=reading_splits(READING)?;
+    let old_steps=trainer.steps();
+    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    let grammar=grammar_splits(GRAMMAR)?;
+    let primer=primer_splits(PRIMER)?;
+    let qa=|rows:&[ReadingRow<'_>]|->io::Result<Vec<(Vec<usize>,Vec<Option<usize>>)>>{
+        let mut encoded=Vec::new();
+        for &r in rows{
+            let (ids,targets)=bpe_instruction(&tok,&reading_prompt(r),r.answer,trainer.config().max_context).map_err(err)?;
+            if ids.len()!=targets.len(){return Err(io::Error::other("QA supervision shape"));}
+            encoded.push((ids,targets));
+        }
+        Ok(encoded)
+    };
+    let train_rows=qa(&train)?;
+    let val_rows=qa(&valid)?;
+    let test_rows=qa(&test)?;
+    let eval=|t:&FullModelTrainer,rows:&[(Vec<usize>,Vec<Option<usize>>)]|->io::Result<f64>{
+        let mut sum=0.0;let mut n=0usize;
+        for (ids,targets) in rows{
+            let m=t.evaluate(ids,targets,DIALOGUE_BUDGET).map_err(err)?;
+            sum+=m.loss*m.supervised_tokens as f64;n+=m.supervised_tokens;
+        }
+        if n==0{return Err(io::Error::other("No supervised reading targets"));}
+        Ok(sum/n as f64)
+    };
+    let replay=|t:&FullModelTrainer|->io::Result<(f64,f64)>{
+        let mut total=[0.0f64;2];let mut counts=[0usize;2];
+        for (i,rows) in [&primer[1][..],&grammar[1][..]].iter().enumerate(){
+            for &(_,doc) in *rows{
+                pretrain_windows(&tok,doc,|ids,targets|{
+                    let m=t.evaluate(ids,targets,DIALOGUE_BUDGET).map_err(err)?;
+                    total[i]+=m.loss*m.supervised_tokens as f64;counts[i]+=m.supervised_tokens;
+                    Ok(())
+                })?;
+            }
+        }
+        Ok((total[0]/counts[0] as f64,total[1]/counts[1] as f64))
+    };
+    let qa_base=eval(&trainer,&val_rows)?;
+    let (primer_base,grammar_base)=replay(&trainer)?;
+    let mut best=None;let mut best_val=qa_base;let mut best_epoch=0;
+    for epoch in 1..=epochs{
+        // SFT for answers; replay literacy and grammar to limit forgetting.
+        let schedule=jarvis_native_reference::training::LearningRateSchedule{peak:0.0001,minimum:0.0001,warmup_steps:0,total_steps:1};
+        let mut windows:Vec<jarvis_native_reference::corpus::TrainingWindow>=Vec::new();
+        for (ids,targets) in &train_rows{
+            windows.push(jarvis_native_reference::corpus::TrainingWindow{inputs:ids.clone(),targets:targets.clone()});
+        }
+        for &(_,doc) in primer[0].iter().chain(grammar[0].iter()){
+            pretrain_windows(&tok,doc,|ids,targets|{
+                windows.push(jarvis_native_reference::corpus::TrainingWindow{inputs:ids.to_vec(),targets:targets.to_vec()});Ok(())
+            })?;
+        }
+        let mut rng=73u64.wrapping_add(epoch as u64);
+        for i in (1..windows.len()).rev(){rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;windows.swap(i,(rng%(i as u64+1)) as usize);}
+        for batch in windows.chunks(4){
+            trainer.step_batch_scheduled(batch,schedule,DIALOGUE_BUDGET).map_err(err)?;
+        }
+        let val=eval(&trainer,&val_rows)?;
+        let (p,g)=replay(&trainer)?;
+        println!("reading epoch={epoch} updates={} validation_qa_loss={val:.6} primer_loss={p:.6} grammar_loss={g:.6}",trainer.steps());
+        if val<best_val && p<=primer_base+0.25 && g<=grammar_base+0.25{
+            best_val=val;best_epoch=epoch;
+            best=Some(trainer.checkpoint_bytes(DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?);
+        }
+    }
+    let bytes=best.ok_or_else(||io::Error::other("No reading checkpoint passed validation/replay gates; original unchanged"))?;
+    drop(trainer);
+    let restored=FullModelTrainer::from_checkpoint(&bytes,DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    if restored.steps()<=old_steps || eval(&restored,&val_rows)?.to_bits()!=best_val.to_bits(){
+        return Err(io::Error::other("Reading checkpoint restore mismatch"));
+    }
+    let (_,baseline)=load_dialogue_bundle(grammar_bundle)?;
+    let test_before=eval(&baseline,&test_rows)?;
+    let test_after=eval(&restored,&test_rows)?;
+    let (p_old,g_old)=replay(&baseline)?;
+    let (p_new,g_new)=replay(&restored)?;
+    let mut exact=0;
+    for row in &test{
+        // Important: generated answer, not teacher-forced loss.
+        let generated=dialogue_answer(&tok,&restored,&reading_prompt(*row));
+        let ok=generated.as_ref().is_ok_and(|s|s.trim()==row.answer);
+        if ok{exact+=1;}
+        println!("reading held-out question={} answer={} generated={} exact={ok}",row.question,row.answer,generated.unwrap_or_else(|e|format!("<INVALID: {e}>")));
+    }
+    println!("Reading held-out exact: {exact}/{}; held-out QA loss: {test_before:.6} -> {test_after:.6}; primer loss {p_old:.6} -> {p_new:.6}; grammar loss {g_old:.6} -> {g_new:.6}; chosen epoch {best_epoch}",test.len());
+    if test_after>=test_before || p_new>p_old+0.25 || g_new>g_old+0.25{
+        return Err(io::Error::other("Reading held-out or retention regression: new bundle NOT published"));
+    }
+    // Preserve all intermediate results even if exact answers remain weak;
+    // exact is reported separately and never claimed as reading comprehension.
+    let artifact=tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?;
+    save_dialogue_bundle(output,&artifact,&bytes)?;
+    println!("PASS: reading continuation weights published; generated exact {exact}/{} (not necessarily comprehension)",test.len());
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn reading_corpus_is_disjoint(){
+    let split=reading_splits(READING).unwrap();
+    assert_eq!(split.iter().map(Vec::len).collect::<Vec<_>>(),vec![24,4,4]);
+    assert!(reading_splits(&format!("{READING}\ntest\t{}\t{}\t{}",split[0][0].story,split[0][0].question,split[0][0].answer)).is_err());
+    assert!(reading_splits("train\tbad").is_err());
+}
+
 fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     let bundle=if args.len()==2 && args[0]=="dialogue-serve"{Some(load_dialogue_bundle(std::path::Path::new(&args[1]))?)}else{None};
     if !args.is_empty() && bundle.is_none(){
+        if args.len()==4 && args[0]=="reading-train"{
+            let epochs=args[3].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
+            return reading_train(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),epochs);
+        }
         if args.len()==4 && args[0]=="grammar-train"{
             let epochs=args[3].to_str().ok_or_else(||io::Error::other("Invalid epochs"))?.parse::<usize>().map_err(io::Error::other)?;
             return grammar_train(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),epochs);
@@ -1752,7 +1892,7 @@ fn main()->io::Result<()>{
             println!("{}",trained_generate(std::path::Path::new(&args[1]),prompt)?);return Ok(());
         }
         if args.len()==3 && args[0]=="train-resume"{println!("{}",resume_training(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?);return Ok(()); }
-        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [grammar-train PRIMER_BUNDLE OUTPUT EPOCHS | primer-train EPOCHS_PER_STAGE OUTPUT | creator-integrate INPUT OUTPUT EPOCHS | creator-train EPOCHS OUTPUT | creator-chat BUNDLE | library-pretrain DOCS META NEW_DIR EPOCHS | library-pretrain-pause DOCS META NEW_DIR EPOCHS STOP_AFTER | library-pretrain-resume OLD_RUN NEW_DIR [INTERVAL] | library-pretrain-steps DOCS META NEW_DIR EPOCHS INTERVAL STOP_STEP_OR_0 | train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
+        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [reading-train GRAMMAR_BUNDLE OUTPUT EPOCHS | grammar-train PRIMER_BUNDLE OUTPUT EPOCHS | primer-train EPOCHS_PER_STAGE OUTPUT | creator-integrate INPUT OUTPUT EPOCHS | creator-train EPOCHS OUTPUT | creator-chat BUNDLE | library-pretrain DOCS META NEW_DIR EPOCHS | library-pretrain-pause DOCS META NEW_DIR EPOCHS STOP_AFTER | library-pretrain-resume OLD_RUN NEW_DIR [INTERVAL] | library-pretrain-steps DOCS META NEW_DIR EPOCHS INTERVAL STOP_STEP_OR_0 | train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
         let report=training_experiment(Some(std::path::Path::new(&args[1]))).map_err(|e|io::Error::other(format!("{e:?}")))?;
         println!("{report}");return Ok(());
     }
