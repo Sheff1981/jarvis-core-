@@ -665,6 +665,25 @@ pub fn import_reviewed_batch(
 #[cfg(test)]
 mod registry_tests{
     use super::*;
+    #[test] fn reviewed_import_end_to_end(){
+        let root=std::env::temp_dir().join(format!("jarvis-reviewed-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut corpus=DiskCorpus::open(&root.join("docs"),1024,10).unwrap();
+        let meta=root.join("meta");
+        let registry=SourceRegistry::from_tsv("id\turl\tlanguage_hint\tdiscipline_hint\tlicense_status\treview_status\tadmission\ntest\thttps://example.org/\tru\tscience\tVERIFIED\tAPPROVED\tALLOW\n").unwrap();
+        let p=Provenance{source:"https://example.org/".into(),author:"Test".into(),license:"CC0-1.0".into(),language:"ru".into(),discipline:"science".into()};
+        let path=root.join("input.txt");
+        std::fs::write(&path,"Наука изучает мир").unwrap();
+        let mut denied=p.clone();denied.source="https://unknown.example/".into();
+        assert!(import_reviewed_batch(&mut corpus,&meta,[(path.clone(),denied)],1,&registry,|_|Ok(()),|_,_|Ok(())).is_err());
+        assert_eq!(corpus.len().unwrap(),0);
+        assert!(!meta.exists());
+        assert!(import_reviewed_batch(&mut corpus,&meta,[(path.clone(),p.clone())],1,&registry,|_|Err(io::Error::other("Quality rejected")),|_,_|Ok(())).is_err());
+        assert_eq!(corpus.len().unwrap(),0);
+        let stats=import_reviewed_batch(&mut corpus,&meta,[(path,p)],1,&registry,|text|{assert_eq!(text,"Наука изучает мир");Ok(())},|_,_|Ok(())).unwrap();
+        assert_eq!(stats.accepted,1);
+        assert_eq!(audit_library(&corpus,&meta).unwrap(),1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test] fn registry_default_deny(){
         let registry=SourceRegistry::from_tsv(include_str!("../corpora/SOURCE_REGISTRY.tsv")).unwrap();
         assert!(!registry.allows("https://rus-imperia.ru/"));
