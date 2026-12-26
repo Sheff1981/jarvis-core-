@@ -12,7 +12,7 @@ permissions:
 jobs:
   acquire:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Acquire one candidate
@@ -29,14 +29,16 @@ jobs:
               with pathlib.Path(f"pilot/candidate-{i}.json").open("w") as meta:
                   result=subprocess.run(["python3","tools/acquire_wikisource_pilot.py",title,f"pilot/candidate-{i}.txt"],stdout=meta)
               print(f"candidate {i}: exit={result.returncode}",flush=True)
-              time.sleep(1)
+              if result.returncode != 0:
+                  time.sleep(30)
+              time.sleep(10)
           PY
       - name: Discover canonical titles
         run: |
           for query in 'Филипок Толстой' 'Косточка Толстой' 'Акула Толстой' 'Крылов Квартет' 'Крылов Слон и Моська' 'Ушинский Спор деревьев'; do
             echo "$query"
             python3 tools/discover_wikisource_pilot.py "$query" | tee -a pilot/discovery.jsonl
-            sleep 1
+            sleep 10
           done
       - uses: actions/upload-artifact@v4
         if: always()
