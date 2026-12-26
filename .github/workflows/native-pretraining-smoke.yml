@@ -16,4 +16,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Train and verify checkpoint
         working-directory: native-reference
+        env:
+          JARVIS_SMOKE_EXPORT: ${{ runner.temp }}/jarvis-smoke-export
         run: cargo test --release --bin jarvis-lab library_pretrain_end_to_end -- --nocapture
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-smoke-checkpoint
+          path: ${{ runner.temp }}/jarvis-smoke-export/
+          if-no-files-found: error
+          retention-days: 7
