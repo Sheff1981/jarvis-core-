@@ -250,7 +250,16 @@ pub struct ImportStats {pub accepted:u64,pub duplicates:u64,pub empty:u64,pub fa
 pub fn import_batch(
     corpus:&mut DiskCorpus,metadata_root:&std::path::Path,
     entries:impl IntoIterator<Item=(std::path::PathBuf,Provenance)>,
-    max_entries:usize,mut report:impl FnMut(&std::path::Path,&str)->io::Result<()>
+    max_entries:usize,report:impl FnMut(&std::path::Path,&str)->io::Result<()>
+)->io::Result<ImportStats>{
+    import_batch_checked(corpus,metadata_root,entries,max_entries,|_,_|Ok(()),report)
+}
+/// Batch admission policy checks provenance and normalized text before writes.
+pub fn import_batch_checked(
+    corpus:&mut DiskCorpus,metadata_root:&std::path::Path,
+    entries:impl IntoIterator<Item=(std::path::PathBuf,Provenance)>,
+    max_entries:usize,mut check:impl FnMut(&Provenance,&str)->io::Result<()>,
+    mut report:impl FnMut(&std::path::Path,&str)->io::Result<()>
 )->io::Result<ImportStats>{
     let mut stats=ImportStats::default();
     for (i,(path,provenance)) in entries.into_iter().enumerate(){
@@ -261,7 +270,8 @@ pub fn import_batch(
         }){
             Ok(f)=>f,Err(e)=>{stats.failed+=1;report(&path,&format!("SOURCE_ERROR: {e}"))?;continue;}
         };
-        match import_text(corpus,metadata_root,file,provenance){
+        let policy_provenance=provenance.clone();
+        match import_text_checked(corpus,metadata_root,file,provenance,|text|check(&policy_provenance,text)){
             Ok(Admission::Accepted(s))=>{
                 stats.accepted+=1;
                 stats.accepted_bytes=stats.accepted_bytes.checked_add(s.len() as u64).ok_or_else(||io::Error::other("Statistics overflow"))?;
@@ -290,6 +300,13 @@ mod batch_tests{
         let stats=import_batch(&mut corpus,&root.join("meta"),entries,4,|_,s|{log.push(s.to_owned());Ok(())}).unwrap();
         assert_eq!(stats,ImportStats{accepted:1,duplicates:1,empty:1,failed:1,accepted_bytes:10});
         assert_eq!(log.len(),4);assert_eq!(corpus.len().unwrap(),1);
+        let path=root.join("rejected");std::fs::write(&path,"Другой документ").unwrap();
+        let p=Provenance{source:"local:test".into(),author:"Author".into(),license:"unknown".into(),language:"ru".into(),discipline:"science".into()};
+        assert!(import_batch_checked(&mut corpus,&root.join("meta"),[(path,p)],1,
+            |p,_|if p.license=="CC0-1.0"{Ok(())}else{Err(io::Error::other("License not approved"))},
+            |_,_|Ok(())).is_err());
+        assert_eq!(corpus.len().unwrap(),1);
+        assert_eq!(audit_library(&corpus,&root.join("meta")).unwrap(),1);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
