@@ -348,6 +348,36 @@ mod audit_tests{
     }
 }
 
+/// Observable quality signals; policy decisions remain with the caller.
+#[derive(Debug,PartialEq,Eq)]
+pub struct QualitySignals {
+    pub words:usize,
+    pub alphabetic:usize,
+    pub characters:usize,
+    pub repeated_lines:usize,
+}
+pub fn quality_signals(text:&str,max_bytes:usize)->io::Result<QualitySignals>{
+    if text.len()>max_bytes{return Err(io::Error::other("Quality byte budget exceeded"));}
+    let mut seen=BTreeSet::new();
+    let mut repeated_lines=0;
+    for line in text.lines().map(str::trim).filter(|s|!s.is_empty()){
+        if !seen.insert(line.to_lowercase()){repeated_lines+=1;}
+    }
+    Ok(QualitySignals{words:text.split_whitespace().count(),
+        alphabetic:text.chars().filter(|c|c.is_alphabetic()).count(),
+        characters:text.chars().count(),repeated_lines})
+}
+#[cfg(test)]
+mod quality_tests{
+    use super::*;
+    #[test] fn unicode_quality_signals(){
+        assert_eq!(quality_signals("Ёж 42\nёж 42",100).unwrap(),
+            QualitySignals{words:4,alphabetic:4,characters:11,repeated_lines:1});
+        assert_eq!(quality_signals("123 !!!",100).unwrap().alphabetic,0);
+        assert!(quality_signals("ёж",3).is_err());
+    }
+}
+
 /// Lexical near-duplicate score using unique consecutive three-word shingles.
  /// This is a bounded reference comparison, not semantic similarity.
 pub fn near_duplicate_score(a:&str,b:&str,max_words:usize)->io::Result<f64>{
