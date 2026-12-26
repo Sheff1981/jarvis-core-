@@ -1,0 +1,30 @@
+import hashlib
+import json
+import pathlib
+import sys
+
+def audit(root):
+    seen=set()
+    pages=set()
+    report=[]
+    for path in sorted(root.glob("*.txt")):
+        meta=root/("metadata.json" if path.name=="text.txt" else path.stem+".json")
+        row=json.loads(meta.read_text(encoding="utf-8"))
+        raw=path.read_bytes()
+        digest=hashlib.sha256(raw).hexdigest()
+        if digest!=row["sha256"] or len(raw)!=row["bytes"] or not 0<len(raw)<=65536:
+            raise ValueError(f"Integrity failure: {path}")
+        normalized=" ".join(raw.decode("utf-8").casefold().split())
+        if not any(c.isalpha() for c in normalized):
+            raise ValueError(f"No alphabetic content: {path}")
+        if normalized in seen or row["pageid"] in pages:
+            raise ValueError(f"Duplicate document: {path}")
+        seen.add(normalized)
+        pages.add(row["pageid"])
+        report.append({"title":row["title"],"bytes":len(raw),"sha256":digest,"revision":row["revision"],"review_status":"PENDING"})
+    if not report:
+        raise ValueError("Empty corpus")
+    return {"documents":len(report),"bytes":sum(r["bytes"] for r in report),"records":report,"training_approved":False}
+
+if __name__=="__main__":
+    print(json.dumps(audit(pathlib.Path(sys.argv[1])),ensure_ascii=False,indent=2))
