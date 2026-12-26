@@ -1,0 +1,19 @@
+name: Native pretraining smoke
+on:
+  push:
+    branches: [feature/native-model-init]
+    paths:
+      - native-reference/src/**
+      - .github/workflows/native-pretraining-smoke.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pretraining:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Train and verify checkpoint
+        working-directory: native-reference
+        run: cargo test --release --bin jarvis-lab library_pretrain_end_to_end -- --nocapture
