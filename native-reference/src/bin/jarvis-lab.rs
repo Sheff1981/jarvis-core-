@@ -1742,6 +1742,50 @@ fn reading_splits(data:&str)->io::Result<[Vec<ReadingRow<'_>>;3]>{
 fn reading_prompt(row:ReadingRow<'_>)->String{
     format!("Прочитай рассказ: {}\nВопрос: {}",row.story,row.question)
 }
+// Fixed cross-checkpoint exam. Exact generation only; no training or prompt routing.
+// A common question is not necessarily unseen by every independently trained model.
+fn common_exam_cases()->io::Result<Vec<(&'static str,String,String)>>{
+    let mut cases=Vec::new();
+    for (group,data) in [("dialogue",include_str!("../../corpora/dialogue-ru-v2/test.tsv")),("creator",CREATOR_TEST)]{
+        for line in data.lines(){
+            let (q,a)=line.split_once('\t').ok_or_else(||io::Error::other("Invalid common exam TSV"))?;
+            cases.push((group,q.to_owned(),a.to_owned()));
+        }
+    }
+    let [_,_,test]=reading_splits(READING)?;
+    for row in test{cases.push(("reading",reading_prompt(row),row.answer.to_owned()));}
+    Ok(cases)
+}
+fn common_exam(label:&str,tok:&ByteBpe,model:&jarvis_native_reference::training::FullModelTrainer)->io::Result<Vec<bool>>{
+    let cases=common_exam_cases()?;
+    let mut scores=Vec::new();
+    println!("COMMON_EXAM model={label} parameters={} updates={} vocab={}",model.parameter_count(),model.steps(),tok.vocab_size());
+    for (group,q,a) in &cases{
+        let generated=dialogue_answer(tok,model,q);
+        let ok=generated.as_ref().is_ok_and(|s|s.trim()==a.as_str());
+        scores.push(ok);
+        println!("COMMON_EXAM model={label} group={group} question={q:?} expected={a:?} generated={generated:?} exact={ok}");
+    }
+    for group in ["dialogue","creator","reading"]{
+        let subset=cases.iter().zip(&scores).filter(|(r,_)|r.0==group);
+        let (correct,total)=subset.fold((0,0),|(c,n),(_,ok)|(c+usize::from(*ok),n+1));
+        println!("COMMON_EXAM model={label} group={group} exact={correct}/{total}");
+    }
+    println!("COMMON_EXAM model={label} total={}/{} (exact generation; exposure varies by model)",scores.iter().filter(|&&b|b).count(),scores.len());
+    Ok(scores)
+}
+#[cfg(test)]
+#[test]
+fn common_exam_has_fixed_unique_questions(){
+    let cases=common_exam_cases().unwrap();
+    assert_eq!(cases.len(),19);
+    for (group,count) in [("dialogue",12),("creator",3),("reading",4)]{
+        assert_eq!(cases.iter().filter(|r|r.0==group).count(),count);
+    }
+    let unique:std::collections::BTreeSet<_>=cases.iter().map(|r|&r.1).collect();
+    assert_eq!(unique.len(),cases.len());
+}
+
 // Isolated train-only memorization probe. Never saves or replaces candidate weights.
 // It separates optimization failure from generalization failure on unseen stories.
 fn reading_memorization_probe(tok:&ByteBpe,checkpoint:&[u8],train:&[ReadingRow<'_>])->io::Result<()>{
@@ -1921,6 +1965,11 @@ fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:
     let test_after=eval(&restored,&test_rows)?;
     let (p_old,g_old)=replay(&baseline)?;
     let (p_new,g_new)=replay(&restored)?;
+    let previous_exam=common_exam("grammar-parent",&tok,&baseline)?;
+    let candidate_exam=common_exam("reading-candidate",&tok,&restored)?;
+    let lost=previous_exam.iter().zip(&candidate_exam).filter(|(before,after)|**before && !**after).count();
+    let gained=previous_exam.iter().zip(&candidate_exam).filter(|(before,after)|!**before && **after).count();
+    println!("COMMON_EXAM same-lineage gained={gained} lost={lost}");
     // Diagnose memorization separately from generalization, using identical
     // autoregressive decoding on original training and validation examples.
     let mut train_exact=0usize;
@@ -1974,6 +2023,7 @@ fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:
     // Require at least one exact generated answer on a held-out story to publish
     // a reading-capable candidate; otherwise keep the previous grammar bundle.
     if exact==0{return Err(io::Error::other("Zero held-out reading answers correct; trained candidate NOT published"));}
+    if lost>0{return Err(io::Error::other("Common exam detected a previously correct answer lost; candidate NOT published"));}
     // Counterfactual evaluation, independent of the training templates and stories.
     // Both answers must be correct, not merely different.
     let mut pairs_correct=0usize;
@@ -2043,6 +2093,12 @@ fn main()->io::Result<()>{
     let bundle=if args.len()==2 && args[0]=="dialogue-serve"{Some(load_dialogue_bundle(std::path::Path::new(&args[1]))?)}else{None};
     if !args.is_empty() && bundle.is_none(){
         if args.len()==1 && args[0]=="reading-evidence"{return reading_evidence_eval();}
+        if args.len()==3 && args[0]=="common-exam"{
+            let label=args[1].to_str().ok_or_else(||io::Error::other("Invalid exam label"))?;
+            let (tok,model)=load_dialogue_bundle(std::path::Path::new(&args[2]))?;
+            common_exam(label,&tok,&model)?;
+            return Ok(());
+        }
         if args.len()==4 && args[0]=="reading-train"{
             let epochs=args[3].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
             return reading_train(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),epochs);
