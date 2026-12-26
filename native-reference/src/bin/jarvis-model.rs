@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use jarvis_native_reference::{parameters::{DecoderLayout,DType},memory_planner,checkpoint};
 use std::path::Path;
-const HELP:&str="jarvis-model plan <tiny|billion> <chunk-MiB>\njarvis-model init <tiny|billion> <chunk-MiB> <path> <seed>\njarvis-model verify <tiny|billion> <chunk-MiB> <path>\njarvis-model library-source-check <registry.tsv> <source-url>\njarvis-model library-import <registry.tsv> <docs> <meta> <file> <source-url> <author> <license> <language> <discipline>";
+const HELP:&str="jarvis-model plan <tiny|billion> <chunk-MiB>\njarvis-model init <tiny|billion> <chunk-MiB> <path> <seed>\njarvis-model verify <tiny|billion> <chunk-MiB> <path>\njarvis-model library-source-check <registry.tsv> <source-url>\njarvis-model library-import <registry.tsv> <docs> <meta> <file> <source-url> <author> <license> <language> <discipline>\njarvis-model library-acquire <registry.tsv> <originals> <metadata> <file> <source-url> <document-url> <author> <license> <language> <discipline> <retrieved-unix-seconds>\njarvis-model library-acquisition-audit <originals> <metadata> <max-entries>";
 fn run(args:&[String])->Result<(),String>{
     if args.len()==1 && args[0]=="--help"{println!("{HELP}");return Ok(());}
     if args.len()==3 && args[0]=="library-source-check"{
@@ -32,6 +32,27 @@ fn run(args:&[String])->Result<(),String>{
         if stats.failed>0 || stats.empty>0{return Err("document not imported".into());}
         let count=audit_library(&corpus,meta).map_err(|e|e.to_string())?;
         println!("PASS library documents={count} accepted={} duplicates={}",stats.accepted,stats.duplicates);
+        return Ok(());
+    }
+    if args.len()==12 && args[0]=="library-acquire"{
+        use std::io::Read;
+        use jarvis_native_reference::corpus::{SourceRegistry,Provenance,AcquisitionManifest,stage_local_text,commit_acquisition};
+        let mut registry=String::new();
+        std::fs::File::open(&args[1]).map_err(|e|e.to_string())?.take(1024*1024+1).read_to_string(&mut registry).map_err(|e|e.to_string())?;
+        let registry=SourceRegistry::from_tsv(&registry).map_err(|e|e.to_string())?;
+        if !registry.allows(&args[5]){return Err("source not approved".into());}
+        let staged=stage_local_text(Path::new(&args[4]),16*1024*1024).map_err(|e|e.to_string())?;
+        let p=Provenance{source:args[5].clone(),author:args[7].clone(),license:args[8].clone(),language:args[9].clone(),discipline:args[10].clone()};
+        let timestamp=args[11].parse::<u64>().map_err(|e|e.to_string())?;
+        let manifest=AcquisitionManifest::new(&registry,p,args[6].clone(),timestamp,&staged).map_err(|e|e.to_string())?;
+        let path=commit_acquisition(Path::new(&args[3]),Path::new(&args[2]),&manifest,staged.text.as_bytes()).map_err(|e|e.to_string())?;
+        println!("PASS acquisition {}",path.display());
+        return Ok(());
+    }
+    if args.len()==4 && args[0]=="library-acquisition-audit"{
+        let budget=args[3].parse::<usize>().map_err(|e|e.to_string())?;
+        let audit=jarvis_native_reference::corpus::audit_acquisition_library(Path::new(&args[2]),Path::new(&args[1]),budget).map_err(|e|e.to_string())?;
+        println!("PASS acquisition records={} originals={}",audit.records,audit.originals);
         return Ok(());
     }
     let command=args.first().map(String::as_str).ok_or(HELP)?;
