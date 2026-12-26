@@ -1742,6 +1742,50 @@ fn reading_splits(data:&str)->io::Result<[Vec<ReadingRow<'_>>;3]>{
 fn reading_prompt(row:ReadingRow<'_>)->String{
     format!("Прочитай рассказ: {}\nВопрос: {}",row.story,row.question)
 }
+// Isolated train-only memorization probe. Never saves or replaces candidate weights.
+// It separates optimization failure from generalization failure on unseen stories.
+fn reading_memorization_probe(tok:&ByteBpe,checkpoint:&[u8],train:&[ReadingRow<'_>])->io::Result<()>{
+    use jarvis_native_reference::{corpus::TrainingWindow,training::{FullModelTrainer,LearningRateSchedule}};
+    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    let mut probe=FullModelTrainer::from_checkpoint(checkpoint,DIALOGUE_BUDGET).map_err(err)?;
+    let initial_steps=probe.steps();
+    let mut order:Vec<_>=train.iter().copied().collect();
+    order.sort_by_key(|r|r.answer.len());
+    let first=*order.first().ok_or_else(||io::Error::other("Empty train split"))?;
+    let second=*order.iter().find(|r|r.answer!=first.answer && r.question!=first.question).ok_or_else(||io::Error::other("No distinct train example"))?;
+    let examples=[first,second];
+    let mut batch=Vec::new();
+    for row in examples{
+        let (inputs,targets)=bpe_instruction(tok,&reading_prompt(row),row.answer,probe.config().max_context).map_err(err)?;
+        batch.push(TrainingWindow{inputs,targets});
+    }
+    let schedule=LearningRateSchedule{peak:0.001,minimum:0.001,warmup_steps:0,total_steps:1};
+    for round in 0..=4{
+        if round>0{
+            for _ in 0..20{probe.step_batch_scheduled(&batch,schedule,DIALOGUE_BUDGET).map_err(err)?;}
+        }
+        let mut sum=0.0;let mut accuracy=0.0;let mut tokens=0usize;let mut exact=0usize;
+        for (row,window) in examples.iter().zip(&batch){
+            let m=probe.evaluate(&window.inputs,&window.targets,DIALOGUE_BUDGET).map_err(err)?;
+            sum+=m.loss*m.supervised_tokens as f64;
+            accuracy+=m.accuracy*m.supervised_tokens as f64;
+            tokens+=m.supervised_tokens;
+            let generated=dialogue_answer(tok,&probe,&reading_prompt(*row));
+            let ok=generated.as_ref().is_ok_and(|s|s.trim()==row.answer);
+            exact+=usize::from(ok);
+            println!("Reading memorization probe: question={} expected={} generated={generated:?} exact={ok}",row.question,row.answer);
+        }
+        let updates=probe.steps()-initial_steps;
+        println!("Reading memorization probe: updates={updates} teacher_forced_loss={:.6} token_accuracy={:.6} generated_exact={exact}/2 (train only; weights discarded)",sum/tokens as f64,accuracy/tokens as f64);
+        if exact==2 && accuracy==tokens as f64{
+            println!("Reading memorization probe: PASS two train examples; NOT evidence of generalization");
+            return Ok(());
+        }
+    }
+    println!("Reading memorization probe: FAIL bounded 80-update memorization; inspect optimization and decoding");
+    Ok(())
+}
+
 fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:usize)->io::Result<()>{
     use jarvis_native_reference::training::FullModelTrainer;
     if !(1..=12).contains(&epochs) || output.exists(){return Err(io::Error::other("Reading epochs/output invalid"));}
@@ -1879,10 +1923,19 @@ fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:
     let (p_new,g_new)=replay(&restored)?;
     // Diagnose memorization separately from generalization, using identical
     // autoregressive decoding on original training and validation examples.
+    let mut train_exact=0usize;
     for (split,rows) in [("train",&train),("validation",&valid)]{
         let mut correct=0usize;
         let mut nonempty=0usize;
+        let mut supervised_tokens=0usize;
+        let mut token_hits=0.0;
+        let mut weighted_loss=0.0;
         for row in rows{
+            let (ids,targets)=bpe_instruction(&tok,&reading_prompt(*row),row.answer,restored.config().max_context).map_err(err)?;
+            let m=restored.evaluate(&ids,&targets,DIALOGUE_BUDGET).map_err(err)?;
+            supervised_tokens+=m.supervised_tokens;
+            token_hits+=m.accuracy*m.supervised_tokens as f64;
+            weighted_loss+=m.loss*m.supervised_tokens as f64;
             let generated=dialogue_answer(&tok,&restored,&reading_prompt(*row));
             let ok=generated.as_ref().is_ok_and(|s|s.trim()==row.answer);
             correct+=usize::from(ok);
@@ -1890,6 +1943,12 @@ fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:
             println!("Reading diagnostic {split}: question={} expected={} generated={generated:?} exact={ok}",row.question,row.answer);
         }
         println!("Reading diagnostic {split}: exact={correct}/{} nonempty={nonempty}/{} (not held-out evidence)",rows.len(),rows.len());
+        println!("Reading diagnostic {split}: teacher_forced_loss={:.6} token_accuracy={:.6}",weighted_loss/supervised_tokens as f64,token_hits/supervised_tokens as f64);
+        if split=="train"{train_exact=correct;}
+    }
+    if train_exact==0{
+        // Probe only the training split, without modifying restored or bytes.
+        reading_memorization_probe(&tok,&bytes,&train)?;
     }
     // Separate diagnostic counts: exact-answer pass/fail must remain strict,
     // but UTF-8 fragments and incorrect predictions need to be observable.
