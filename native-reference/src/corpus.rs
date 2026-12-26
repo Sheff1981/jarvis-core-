@@ -732,3 +732,43 @@ mod staging_tests{
         std::fs::remove_file(path).unwrap();
     }
 }
+
+/// Original-document identity, distinct from normalized training provenance.
+pub struct AcquisitionManifest {
+    pub source:Provenance,
+    pub document_url:String,
+    pub retrieved_unix_seconds:u64,
+    pub original_bytes:usize,
+    pub original_sha256:[u8;32],
+}
+impl AcquisitionManifest {
+    pub fn new(registry:&SourceRegistry,source:Provenance,document_url:String,retrieved_unix_seconds:u64,staged:&StagedText)->io::Result<Self>{
+        if !registry.allows(&source.source) || !document_url.starts_with("https://")
+            || document_url.len()>4096 || document_url.chars().any(|c|c.is_control()||c.is_whitespace())
+            || retrieved_unix_seconds==0 || staged.original_bytes==0 {
+            return Err(io::Error::other("Invalid acquisition provenance"));
+        }
+        DocumentManifest::new(&staged.text,source.clone())?;
+        if staged.original_bytes!=staged.text.len() || staged.original_sha256!=crate::training::checkpoint::sha256(staged.text.as_bytes()){
+            return Err(io::Error::other("Staged original integrity mismatch"));
+        }
+        Ok(Self{source,document_url,retrieved_unix_seconds,original_bytes:staged.original_bytes,original_sha256:staged.original_sha256})
+    }
+    pub fn verify_original(&self,bytes:&[u8])->bool{
+        bytes.len()==self.original_bytes && crate::training::checkpoint::sha256(bytes)==self.original_sha256
+    }
+}
+#[cfg(test)]
+mod acquisition_manifest_tests{
+    use super::*;
+    #[test]fn acquisition_identity(){
+        let registry=SourceRegistry::from_tsv("id\turl\tlanguage_hint\tdiscipline_hint\tlicense_status\treview_status\tadmission\ntest\thttps://example.org/\tru\tscience\tVERIFIED\tAPPROVED\tALLOW\n").unwrap();
+        let p=Provenance{source:"https://example.org/".into(),author:"Test".into(),license:"CC0-1.0".into(),language:"ru".into(),discipline:"science".into()};
+        let raw="Наука\r\n";
+        let staged=StagedText{text:raw.into(),original_bytes:raw.len(),original_sha256:crate::training::checkpoint::sha256(raw.as_bytes())};
+        let m=AcquisitionManifest::new(&registry,p.clone(),"https://example.org/book".into(),1,&staged).unwrap();
+        assert!(m.verify_original(raw.as_bytes()));
+        assert!(!m.verify_original("Наука\n".as_bytes()));
+        assert!(AcquisitionManifest::new(&registry,p,"http://example.org/book".into(),1,&staged).is_err());
+    }
+}
