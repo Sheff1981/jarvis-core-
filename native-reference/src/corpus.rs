@@ -817,26 +817,12 @@ mod acquisition_manifest_tests{
 
 /// Store verified original bytes by content digest. Single writer required.
 pub fn store_acquisition_original(root:&std::path::Path,manifest:&AcquisitionManifest,bytes:&[u8])->io::Result<std::path::PathBuf>{
-    use std::io::Write;
     if !manifest.verify_original(bytes){return Err(io::Error::other("Original integrity mismatch"));}
     std::fs::create_dir_all(root)?;
     if !std::fs::symlink_metadata(root)?.is_dir(){return Err(io::Error::other("Invalid originals directory"));}
     let hash=manifest.original_sha256.iter().map(|b|format!("{b:02x}")).collect::<String>();
     let path=root.join(format!("{hash}.original"));
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path){
-        Ok(mut file)=>{
-            let result=file.write_all(bytes).and_then(|_|file.sync_all());
-            drop(file);
-            if let Err(e)=result{let _=std::fs::remove_file(&path);return Err(e);}
-        }
-        Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{
-            if !std::fs::symlink_metadata(&path)?.is_file(){return Err(io::Error::other("Invalid original file"));}
-            let mut existing=Vec::new();
-            std::fs::File::open(&path)?.take(bytes.len() as u64+1).read_to_end(&mut existing)?;
-            if existing!=bytes{return Err(io::Error::other("Stored original integrity mismatch"));}
-        }
-        Err(e)=>return Err(e),
-    }
+    publish_acquisition_file(&path,bytes)?;
     Ok(path)
 }
 
@@ -856,27 +842,13 @@ impl AcquisitionManifest {
 /// Persist a provenance record after verifying its original. Distinct sources
 /// for identical original bytes retain distinct metadata records.
 pub fn store_acquisition_metadata(root:&std::path::Path,manifest:&AcquisitionManifest,original:&[u8])->io::Result<std::path::PathBuf>{
-    use std::io::Write;
     if !manifest.verify_original(original){return Err(io::Error::other("Original integrity mismatch"));}
     let record=manifest.to_tsv()?;
     let hash=crate::training::checkpoint::sha256(record.as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>();
     std::fs::create_dir_all(root)?;
     if !std::fs::symlink_metadata(root)?.is_dir(){return Err(io::Error::other("Invalid acquisition metadata directory"));}
     let path=root.join(format!("{hash}.acq.tsv"));
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path){
-        Ok(mut file)=>{
-            let result=file.write_all(record.as_bytes()).and_then(|_|file.sync_all());
-            drop(file);
-            if let Err(e)=result{let _=std::fs::remove_file(&path);return Err(e);}
-        }
-        Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{
-            if !std::fs::symlink_metadata(&path)?.is_file(){return Err(io::Error::other("Invalid acquisition metadata file"));}
-            let mut existing=Vec::new();
-            std::fs::File::open(&path)?.take(record.len() as u64+1).read_to_end(&mut existing)?;
-            if existing!=record.as_bytes(){return Err(io::Error::other("Acquisition metadata integrity mismatch"));}
-        }
-        Err(e)=>return Err(e),
-    }
+    publish_acquisition_file(&path,record.as_bytes())?;
     Ok(path)
 }
 
@@ -1005,4 +977,37 @@ pub fn commit_acquisition(metadata:&std::path::Path,originals:&std::path::Path,m
     let path=store_acquisition_metadata(metadata,manifest,bytes)?;
     audit_acquisition_record(&path,originals)?;
     Ok(path)
+}
+
+/// Write and sync a temporary file before publishing its immutable name.
+/// Hard links provide no-replace publication on supported filesystems.
+fn publish_acquisition_file(path:&std::path::Path,bytes:&[u8])->io::Result<()>{
+    use std::io::Write;
+    fn verify(path:&std::path::Path,bytes:&[u8])->io::Result<()>{
+        if !std::fs::symlink_metadata(path)?.is_file(){return Err(io::Error::other("Invalid acquisition file"));}
+        let mut existing=Vec::new();
+        std::fs::File::open(path)?.take(bytes.len() as u64+1).read_to_end(&mut existing)?;
+        if existing!=bytes{return Err(io::Error::other("Stored acquisition integrity mismatch"));}
+        Ok(())
+    }
+    match std::fs::symlink_metadata(path){
+        Ok(_)=>return verify(path,bytes),
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e),
+    }
+    let tmp=path.with_extension(format!("pending-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos()));
+    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let result=file.write_all(bytes).and_then(|_|file.sync_all());
+    drop(file);
+    let result=result.and_then(|_|match std::fs::hard_link(&tmp,path){
+        Ok(())=>Ok(()),
+        Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>verify(path,bytes),
+        Err(e)=>Err(e),
+    });
+    let cleanup=std::fs::remove_file(&tmp);
+    result?;
+    cleanup?;
+    #[cfg(unix)]
+    std::fs::File::open(path.parent().ok_or_else(||io::Error::other("Missing parent"))?)?.sync_all()?;
+    Ok(())
 }
