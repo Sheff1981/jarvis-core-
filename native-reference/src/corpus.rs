@@ -775,6 +775,39 @@ mod acquisition_manifest_tests{
         let m=AcquisitionManifest::new(&registry,p.clone(),"https://example.org/book".into(),1,&staged).unwrap();
         assert!(m.verify_original(raw.as_bytes()));
         assert!(!m.verify_original("Наука\n".as_bytes()));
+        let root=std::env::temp_dir().join(format!("jarvis-original-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let path=store_acquisition_original(&root,&m,raw.as_bytes()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(),raw.as_bytes());
+        assert_eq!(store_acquisition_original(&root,&m,raw.as_bytes()).unwrap(),path);
+        assert!(store_acquisition_original(&root,&m,b"wrong").is_err());
+        std::fs::write(&path,b"corrupt").unwrap();
+        assert!(store_acquisition_original(&root,&m,raw.as_bytes()).is_err());
+        std::fs::remove_dir_all(root).unwrap();
         assert!(AcquisitionManifest::new(&registry,p,"http://example.org/book".into(),1,&staged).is_err());
     }
+}
+
+/// Store verified original bytes by content digest. Single writer required.
+pub fn store_acquisition_original(root:&std::path::Path,manifest:&AcquisitionManifest,bytes:&[u8])->io::Result<std::path::PathBuf>{
+    use std::io::Write;
+    if !manifest.verify_original(bytes){return Err(io::Error::other("Original integrity mismatch"));}
+    std::fs::create_dir_all(root)?;
+    if !std::fs::symlink_metadata(root)?.is_dir(){return Err(io::Error::other("Invalid originals directory"));}
+    let hash=manifest.original_sha256.iter().map(|b|format!("{b:02x}")).collect::<String>();
+    let path=root.join(format!("{hash}.original"));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path){
+        Ok(mut file)=>{
+            let result=file.write_all(bytes).and_then(|_|file.sync_all());
+            drop(file);
+            if let Err(e)=result{let _=std::fs::remove_file(&path);return Err(e);}
+        }
+        Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{
+            if !std::fs::symlink_metadata(&path)?.is_file(){return Err(io::Error::other("Invalid original file"));}
+            let mut existing=Vec::new();
+            std::fs::File::open(&path)?.take(bytes.len() as u64+1).read_to_end(&mut existing)?;
+            if existing!=bytes{return Err(io::Error::other("Stored original integrity mismatch"));}
+        }
+        Err(e)=>return Err(e),
+    }
+    Ok(path)
 }
