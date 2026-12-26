@@ -122,6 +122,28 @@ mod tests{
         assert_eq!(jarvis_native_reference::corpus::audit_library(&corpus,&meta).unwrap(),1);
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]fn acquisition_cli(){
+        let root=std::env::temp_dir().join(format!("jarvis-acq-cli-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let registry=root.join("registry.tsv");let originals=root.join("originals");let meta=root.join("meta");let input=root.join("input.txt");
+        std::fs::write(&registry,"id\turl\tlanguage_hint\tdiscipline_hint\tlicense_status\treview_status\tadmission\ntest\thttps://example.org/\tru\tscience\tVERIFIED\tAPPROVED\tALLOW\n").unwrap();
+        std::fs::write(&input,"Наука изучает мир\r\n").unwrap();
+        let command=|source:&str|args(&["library-acquire",registry.to_str().unwrap(),originals.to_str().unwrap(),meta.to_str().unwrap(),input.to_str().unwrap(),source,"https://example.org/book","","CC0-1.0","ru","science","1"]);
+        let audit=args(&["library-acquisition-audit",originals.to_str().unwrap(),meta.to_str().unwrap(),"10"]);
+        assert!(run(&command("https://unknown.example/")).is_err());
+        assert!(!originals.exists());
+        assert!(run(&command("https://example.org/")).is_ok());
+        assert!(run(&command("https://example.org/")).is_ok());
+        assert!(run(&audit).is_ok());
+        let record=std::fs::read_dir(&meta).unwrap().next().unwrap().unwrap().path();
+        let m=jarvis_native_reference::corpus::audit_acquisition_record(&record,&originals).unwrap();
+        assert_eq!(m.source.author,"UNKNOWN");
+        assert_eq!(std::fs::read_dir(&originals).unwrap().count(),1);
+        assert_eq!(std::fs::read_dir(&meta).unwrap().count(),1);
+        std::fs::write(&record,b"corrupt").unwrap();
+        assert!(run(&audit).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]fn plans(){for profile in ["tiny","billion"]{assert!(run(&args(&["plan",profile,"48"])).is_ok());}}
     #[test]fn rejects(){for s in [&["plan","tiny","0"][..],&["plan","bad","1"],&["init","tiny","1"],&["plan","tiny","65"]]{assert!(run(&args(s)).is_err());}}
 }
