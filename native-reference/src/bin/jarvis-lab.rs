@@ -559,8 +559,11 @@ fn train_cognitive(epochs:usize,output:Option<&std::path::Path>,unified:bool)->i
 }
 const DIALOGUE_BUDGET:usize=64*1024*1024;
 fn save_dialogue_bundle(path:&std::path::Path,tokenizer:&[u8],weights:&[u8])->io::Result<()>{
+    save_scaled_bundle(path,tokenizer,weights,DIALOGUE_BUDGET)
+}
+fn save_scaled_bundle(path:&std::path::Path,tokenizer:&[u8],weights:&[u8],budget:usize)->io::Result<()>{
     let size=16usize.checked_add(tokenizer.len()).and_then(|n|n.checked_add(weights.len())).ok_or_else(||io::Error::other("Bundle size"))?;
-    if size>DIALOGUE_BUDGET{return Err(io::Error::other("Bundle budget"));}
+    if size>budget{return Err(io::Error::other("Bundle budget"));}
     let mut data=Vec::with_capacity(size);
     data.extend_from_slice(b"JRVDLG01");
     data.extend_from_slice(&(tokenizer.len() as u64).to_le_bytes());
@@ -589,13 +592,16 @@ fn save_dialogue_bundle(path:&std::path::Path,tokenizer:&[u8],weights:&[u8])->io
     cleanup
 }
 fn load_dialogue_bundle(path:&std::path::Path)->io::Result<(ByteBpe,jarvis_native_reference::training::FullModelTrainer)>{
+    load_scaled_bundle(path,DIALOGUE_BUDGET)
+}
+fn load_scaled_bundle(path:&std::path::Path,budget:usize)->io::Result<(ByteBpe,jarvis_native_reference::training::FullModelTrainer)>{
     let mut data=Vec::new();
-    std::fs::File::open(path)?.take(DIALOGUE_BUDGET as u64+1).read_to_end(&mut data)?;
-    if data.len()>DIALOGUE_BUDGET || data.len()<16 || &data[..8]!=b"JRVDLG01"{return Err(io::Error::other("Invalid dialogue bundle"));}
+    std::fs::File::open(path)?.take(budget as u64+1).read_to_end(&mut data)?;
+    if data.len()>budget || data.len()<16 || &data[..8]!=b"JRVDLG01"{return Err(io::Error::other("Invalid dialogue bundle"));}
     let n=usize::try_from(u64::from_le_bytes(data[8..16].try_into().unwrap())).map_err(io::Error::other)?;
     let end=16usize.checked_add(n).filter(|&n|n<data.len()).ok_or_else(||io::Error::other("Invalid tokenizer length"))?;
     let tok=ByteBpe::from_artifact(&data[16..end]).map_err(|e|io::Error::other(format!("{e:?}")))?;
-    let t=jarvis_native_reference::training::FullModelTrainer::from_checkpoint(&data[end..],DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    let t=jarvis_native_reference::training::FullModelTrainer::from_checkpoint(&data[end..],budget).map_err(|e|io::Error::other(format!("{e:?}")))?;
     if t.steps()==0{return Err(io::Error::other("No trained steps"));}
     Ok((tok,t))
 }
