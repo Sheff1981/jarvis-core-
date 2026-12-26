@@ -366,6 +366,20 @@ mod dialogue_bpe_regression {
         assert_eq!(trainer.steps(),0);
     }
     #[test]
+    fn scaled_trainer_first_step(){
+        let mut trainer=scaled_trainer(DecoderLayout::PILOT_10M,256*1024*1024).unwrap();
+        let ids=[256,65,66,67];
+        let targets=[Some(65),Some(66),Some(67),Some(257)];
+        let budget=512*1024*1024;
+        let before=trainer.evaluate(&ids,&targets,budget).unwrap();
+        trainer.step(&ids,&targets,budget).unwrap();
+        let after=trainer.evaluate(&ids,&targets,budget).unwrap();
+        assert_eq!(trainer.steps(),1);
+        assert!(before.loss.is_finite() && after.loss.is_finite());
+        assert!(after.loss<before.loss,"{} -> {}",before.loss,after.loss);
+        println!("JARVIS_10M parameters={} loss_before={} loss_after={}",trainer.parameter_count(),before.loss,after.loss);
+    }
+    #[test]
     fn terminal_eos_is_not_text(){
         use jarvis_native_reference::tokenizer::{EOS,USER};
         let tok=ByteBpe::new(&[]).unwrap();
