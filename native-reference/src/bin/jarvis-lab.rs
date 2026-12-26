@@ -711,6 +711,48 @@ fn dialogue_answer(tok:&ByteBpe,t:&jarvis_native_reference::training::FullModelT
     }).map_err(err)?;
     String::from_utf8(bytes).map_err(io::Error::other)
 }
+fn prose_continue(tok:&ByteBpe,t:&jarvis_native_reference::training::FullModelTrainer,q:&str)->io::Result<String>{
+    use jarvis_native_reference::{storage::Storage,tokenizer::{BOS,EOS,is_special},Error};
+    let err=|e:Error|io::Error::other(format!("{e:?}"));
+    if q.trim().is_empty() || q.len()>1024{return Err(io::Error::other("Invalid question"));}
+    let mut ids=vec![BOS];
+    ids.extend(tok.encode(q,t.config().max_context.saturating_sub(52)).map_err(err)?);
+    let bytes=t.with_model(|model|{
+        if model.vocab_size()!=tok.vocab_size(){return Err(Error::Shape);}
+        let mut output=Vec::new();
+        let capacity=ids.len()+48;
+        let mut session=model.session(capacity,DIALOGUE_BUDGET)?;
+        for step in 0..48{
+            let mut logits=None;
+            while session.len()<ids.len(){
+                drop(logits.take());
+                logits=Some(session.step(&CpuReference,ids[session.len()])?);
+            }
+            let logits=logits.ok_or(Error::Shape)?;
+            let scores=match logits.storage(){Storage::F32(v)=>v,_=>return Err(Error::Shape)};
+            let mut best:Option<(usize,f32,Vec<u8>)>=None;
+            for (id,&score) in scores.iter().enumerate(){
+                if !score.is_finite(){return Err(Error::NonFinite);}
+                if best.as_ref().is_some_and(|(_,b,_)|score<=*b){continue;}
+                let piece=if id==EOS{
+                    if std::str::from_utf8(&output).is_err(){continue;}
+                    Vec::new()
+                }else{
+                    if is_special(id){continue;}
+                    let p=tok.decode_bytes(&[id],4096)?;
+                    if output.len()+p.len()>8192 || !utf8_candidate(&output,&p,step==47){continue;}
+                    p
+                };
+                best=Some((id,score,piece));
+            }
+            let (id,_,piece)=best.ok_or(Error::Shape)?;
+            if id==EOS{break;}
+            output.extend_from_slice(&piece);ids.push(id);
+        }
+        Ok(output)
+    }).map_err(err)?;
+    String::from_utf8(bytes).map_err(io::Error::other)
+}
 fn trial_epochs(line:&str)->Option<usize>{
     let n=line.strip_prefix("GET /api/dialogue-trial/")?.strip_suffix(" HTTP/1.1")?.parse::<usize>().ok()?;
     (1..=100).contains(&n).then_some(n)
@@ -1340,6 +1382,18 @@ fn original_ru_pilot_end_to_end(){
     let report=std::fs::read_to_string(output.join("report.txt")).unwrap();
     assert!(report.contains("best_validation_loss=") && report.contains("test_loss="));
     assert!(load_dialogue_bundle(&output.join("epoch-0002.jrv")).is_ok());
+    let (tok,first)=load_dialogue_bundle(&output.join("epoch-0001.jrv")).unwrap();
+    let (_,second)=load_dialogue_bundle(&output.join("epoch-0002.jrv")).unwrap();
+    let initial=dialogue_trainer(tok.vocab_size()).unwrap();
+    let mut samples=String::new();
+    for prompt in ["Математика изучает","Робот использует","Научный эксперимент","Земля вращается"]{
+        for (stage,model) in [("initial",&initial),("epoch1",&first),("epoch2",&second)]{
+            let answer=prose_continue(&tok,model,prompt).unwrap();
+            samples.push_str(&format!("{stage}\t{prompt}\t{answer:?}\n"));
+        }
+    }
+    println!("{samples}");
+    std::fs::write(output.join("generation-samples.tsv"),samples).unwrap();
     println!("ORIGINAL_RU_PILOT docs={} train={} valid={} test={}\\n{}",ids.len(),splits[0],splits[1],splits[2],report);
     if let Some(destination)=std::env::var_os("JARVIS_PILOT_EXPORT"){
         let destination=std::path::PathBuf::from(destination);
