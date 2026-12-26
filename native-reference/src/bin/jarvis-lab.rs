@@ -1777,10 +1777,37 @@ fn reading_corpus_is_disjoint(){
     assert!(reading_splits("train\tbad").is_err());
 }
 
+
+fn reading_evidence_eval()->io::Result<()>{
+    let [train,valid,test]=reading_splits(READING)?;
+    for (name,rows) in [("train",&train),("validation",&valid),("held-out",&test)]{
+        let mut exact=0usize;
+        let mut covered=0usize;
+        for row in rows{
+            let result=jarvis_native_reference::reading::answer(row.story,row.question);
+            if let Some(found)=&result{
+                covered+=1;
+                // Evidence must come from the supplied story, never a stored expected answer.
+                println!("{name}: question={} evidence={} generated={} expected={}",row.question,found.sentence,found.answer,row.answer);
+                if found.answer==row.answer{exact+=1;}
+            }else{
+                println!("{name}: question={} ABSTAIN expected={}",row.question,row.answer);
+            }
+        }
+        println!("READING_EVIDENCE {name} covered={covered}/{} exact={exact}/{}",rows.len(),rows.len());
+        if name=="held-out" && exact<2{
+            return Err(io::Error::other("Grounded reading tool failed independent held-out gate"));
+        }
+    }
+    println!("PASS: symbolic evidence engine (not neural reading comprehension)");
+    Ok(())
+}
+
 fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     let bundle=if args.len()==2 && args[0]=="dialogue-serve"{Some(load_dialogue_bundle(std::path::Path::new(&args[1]))?)}else{None};
     if !args.is_empty() && bundle.is_none(){
+        if args.len()==1 && args[0]=="reading-evidence"{return reading_evidence_eval();}
         if args.len()==4 && args[0]=="reading-train"{
             let epochs=args[3].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
             return reading_train(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),epochs);
@@ -1898,7 +1925,7 @@ fn main()->io::Result<()>{
             println!("{}",trained_generate(std::path::Path::new(&args[1]),prompt)?);return Ok(());
         }
         if args.len()==3 && args[0]=="train-resume"{println!("{}",resume_training(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?);return Ok(()); }
-        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [reading-train GRAMMAR_BUNDLE OUTPUT EPOCHS | grammar-train PRIMER_BUNDLE OUTPUT EPOCHS | primer-train EPOCHS_PER_STAGE OUTPUT | creator-integrate INPUT OUTPUT EPOCHS | creator-train EPOCHS OUTPUT | creator-chat BUNDLE | library-pretrain DOCS META NEW_DIR EPOCHS | library-pretrain-pause DOCS META NEW_DIR EPOCHS STOP_AFTER | library-pretrain-resume OLD_RUN NEW_DIR [INTERVAL] | library-pretrain-steps DOCS META NEW_DIR EPOCHS INTERVAL STOP_STEP_OR_0 | train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
+        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [reading-evidence | reading-train GRAMMAR_BUNDLE OUTPUT EPOCHS | grammar-train PRIMER_BUNDLE OUTPUT EPOCHS | primer-train EPOCHS_PER_STAGE OUTPUT | creator-integrate INPUT OUTPUT EPOCHS | creator-train EPOCHS OUTPUT | creator-chat BUNDLE | library-pretrain DOCS META NEW_DIR EPOCHS | library-pretrain-pause DOCS META NEW_DIR EPOCHS STOP_AFTER | library-pretrain-resume OLD_RUN NEW_DIR [INTERVAL] | library-pretrain-steps DOCS META NEW_DIR EPOCHS INTERVAL STOP_STEP_OR_0 | train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
         let report=training_experiment(Some(std::path::Path::new(&args[1]))).map_err(|e|io::Error::other(format!("{e:?}")))?;
         println!("{report}");return Ok(());
     }
