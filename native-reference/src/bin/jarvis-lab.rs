@@ -801,10 +801,174 @@ mod foundation_tests{
     }
 }
 
+
+// Integrated, bounded reference pretraining on an audited disk library.
+// Output is a new directory; COMPLETE is written only after held-out evaluation.
+// Requires exclusive access to the corpus and metadata until this command returns.
+fn library_pretrain(root:&std::path::Path,meta:&std::path::Path,output:&std::path::Path,epochs:usize)->io::Result<()>{
+    use jarvis_native_reference::{
+        corpus::{DiskCorpus,DatasetSplit,LoaderStats,visit_dataset,write_token_dataset,load_training_batches},
+        tokenizer::{train_bpe,BpeTrainConfig,BpeStop},
+        training::{FullModelTrainer,LearningRateSchedule},
+    };
+    use std::fs;
+    const SEED:u64=42;
+    const MAX_DOC:usize=64*1024;
+    const MAX_TOKENS:usize=MAX_DOC+2;
+    const MAX_CORPUS:usize=2*1024*1024;
+    const MAX_TRAIN:usize=1024*1024;
+    const CONTEXT:usize=64;
+    const BATCH:usize=4;
+    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    if !(1..=100).contains(&epochs){return Err(io::Error::other("Epochs must be 1..100"));}
+    if !root.is_dir() || !meta.is_dir(){return Err(io::Error::other("Existing corpus and metadata directories required"));}
+    let corpus=DiskCorpus::open(root,MAX_DOC,10000)?;
+    let mut train=Vec::new();
+    let mut all_bytes=0usize;
+    let mut train_bytes=0usize;
+    let split=visit_dataset(&corpus,meta,SEED,90,5,|kind,doc|{
+        all_bytes=all_bytes.checked_add(doc.len()).filter(|&n|n<=MAX_CORPUS).ok_or_else(||io::Error::other("Corpus byte limit"))?;
+        if kind==DatasetSplit::Train{
+            train_bytes=train_bytes.checked_add(doc.len()).filter(|&n|n<=MAX_TRAIN).ok_or_else(||io::Error::other("Tokenizer corpus byte limit"))?;
+            train.push(doc.to_string());
+        }
+        Ok(())
+    })?;
+    if split.train==0 || split.validation==0 || split.test==0{return Err(io::Error::other("Train, validation and test must all contain documents"));}
+    let learned=train_bpe(train.iter().map(String::as_str),BpeTrainConfig{target_vocab:512,min_frequency:2,max_corpus_bytes:MAX_TRAIN,max_work:100_000_000},&AtomicBool::new(false)).map_err(err)?;
+    if matches!(learned.stop,BpeStop::WorkLimit|BpeStop::Cancelled){return Err(io::Error::other("Tokenizer training stopped before completion"));}
+    let tok=learned.tokenizer().map_err(err)?;
+    let artifact=tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?;
+    drop(train);
+    // Bounded immutable snapshot: <= 4 bytes per original byte plus framing.
+    // Train/validation/test all read this same verified dataset, never a later file revision.
+    struct Snapshot(Vec<u8>);
+    impl Write for Snapshot{
+        fn write(&mut self,bytes:&[u8])->io::Result<usize>{
+            if self.0.len().checked_add(bytes.len()).filter(|&n|n<=16*1024*1024).is_none(){return Err(io::Error::other("Dataset snapshot budget"));}
+            self.0.try_reserve(bytes.len()).map_err(io::Error::other)?;
+            self.0.extend_from_slice(bytes);Ok(bytes.len())
+        }
+        fn flush(&mut self)->io::Result<()>{Ok(())}
+    }
+    let mut snapshot=Snapshot(Vec::new());
+    let encoded=write_token_dataset(&mut snapshot,&corpus,meta,&tok,SEED,MAX_TOKENS)?;
+    let dataset=snapshot.0;
+    if encoded!=split || dataset.len()>16*1024*1024{return Err(io::Error::other("Dataset changed or exceeded snapshot budget"));}
+    let scan=|kind,emit:&mut dyn FnMut(&[jarvis_native_reference::corpus::TrainingWindow])->io::Result<()>|->io::Result<LoaderStats>{
+        load_training_batches(&dataset[..],&tok,kind,MAX_TOKENS,CONTEXT,BATCH,CONTEXT*BATCH,emit)
+    };
+    let train_stats=scan(DatasetSplit::Train,&mut |_|Ok(()))?;
+    let validation_stats=scan(DatasetSplit::Validation,&mut |_|Ok(()))?;
+    let test_stats=scan(DatasetSplit::Test,&mut |_|Ok(()))?;
+    if train_stats.documents!=split.train || validation_stats.documents!=split.validation || test_stats.documents!=split.test{
+        return Err(io::Error::other("Dataset count mismatch"));
+    }
+    let total_steps=train_stats.batches.checked_mul(epochs as u64).ok_or_else(||io::Error::other("Step count overflow"))?;
+    let schedule=LearningRateSchedule{peak:0.001,minimum:0.0001,warmup_steps:(total_steps/10).min(total_steps.saturating_sub(1)),total_steps};
+    schedule.rate(1).map_err(err)?;
+    let mut trainer=dialogue_trainer(tok.vocab_size()).map_err(err)?;
+    let evaluate=|t:&FullModelTrainer,kind,expected:&LoaderStats|->io::Result<f64>{
+        let mut sum=0.0;let mut targets=0u64;
+        let stats=scan(kind,&mut |batch|{
+            for window in batch{
+                let m=t.evaluate(&window.inputs,&window.targets,DIALOGUE_BUDGET).map_err(err)?;
+                sum+=m.loss*m.supervised_tokens as f64;
+                targets+=m.supervised_tokens as u64;
+            }
+            Ok(())
+        })?;
+        let loss=sum/targets as f64;
+        if &stats!=expected || targets!=expected.targets || !loss.is_finite(){return Err(io::Error::other("Invalid evaluation"));}
+        Ok(loss)
+    };
+    let baseline=evaluate(&trainer,DatasetSplit::Validation,&validation_stats)?;
+    fs::create_dir(output)?;
+    fs::write(output.join("tokenizer.jrv"),&artifact)?;
+    fs::write(output.join("dataset.jrv"),&dataset)?;
+    let mut report=format!("seed={SEED}\nparameters={}\nvocab={}\ntrain_documents={}\nvalidation_documents={}\ntest_documents={}\ntrain_targets_per_epoch={}\nupdates_per_epoch={}\nplanned_updates={}\npeak_lr={}\nminimum_lr={}\nwarmup_steps={}\nvalidation_baseline={baseline:.9}\n",trainer.parameter_count(),tok.vocab_size(),split.train,split.validation,split.test,train_stats.targets,train_stats.batches,total_steps,schedule.peak,schedule.minimum,schedule.warmup_steps);
+    let mut best:Option<(f64,usize)>=None;
+    for epoch in 1..=epochs{
+        let mut loss_sum=0.0;
+        let mut targets=0u64;
+        let stats=scan(DatasetSplit::Train,&mut |batch|{
+            let step=trainer.step_batch_scheduled(batch,schedule,DIALOGUE_BUDGET).map_err(err)?;
+            loss_sum+=step.metrics.loss*step.metrics.supervised_tokens as f64;
+            targets+=step.metrics.supervised_tokens as u64;
+            Ok(())
+        })?;
+        let train_loss=loss_sum/targets as f64;
+        if stats!=train_stats || targets!=train_stats.targets || trainer.steps()!=train_stats.batches*epoch as u64 || !train_loss.is_finite(){
+            return Err(io::Error::other("Training count mismatch"));
+        }
+        let loss=evaluate(&trainer,DatasetSplit::Validation,&validation_stats)?;
+        let path=output.join(format!("epoch-{epoch:04}.jrv"));
+        let weights=trainer.checkpoint_bytes(DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?;
+        save_dialogue_bundle(&path,&artifact,&weights)?;
+        let line=format!("epoch={epoch} updates={} train_loss={train_loss:.9} validation_loss={loss:.9} validation_ppl={:.9}\n",trainer.steps(),loss.exp());
+        print!("{line}");
+        report.push_str(&line);
+        if best.map_or(true,|(previous,_)|loss<previous){best=Some((loss,epoch));}
+    }
+    let (best_loss,best_epoch)=best.ok_or_else(||io::Error::other("Missing checkpoint"))?;
+    drop(trainer);
+    let (restored_tok,restored)=load_dialogue_bundle(&output.join(format!("epoch-{best_epoch:04}.jrv")))?;
+    if restored_tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?!=artifact || restored.steps()!=train_stats.batches*best_epoch as u64{
+        return Err(io::Error::other("Restored checkpoint mismatch"));
+    }
+    let restored_loss=evaluate(&restored,DatasetSplit::Validation,&validation_stats)?;
+    if restored_loss.to_bits()!=best_loss.to_bits(){return Err(io::Error::other("Restored validation mismatch"));}
+    let test_loss=evaluate(&restored,DatasetSplit::Test,&test_stats)?;
+    report.push_str(&format!("best_epoch={best_epoch}\nbest_validation_loss={best_loss:.9}\ntest_loss={test_loss:.9}\ntest_ppl={:.9}\n",test_loss.exp()));
+    fs::write(output.join("report.txt"),&report)?;
+    fs::write(output.join("COMPLETE"),b"JARVIS library pretraining completed\n")?;
+    println!("{report}");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn library_pretrain_end_to_end(){
+    use jarvis_native_reference::corpus::{DiskCorpus,Provenance,DatasetSplit,dataset_split,import_text,Admission};
+    let root=std::env::temp_dir().join(format!("jarvis-library-pretrain-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let docs=root.join("docs");let meta=root.join("meta");let run=root.join("run");
+    let mut corpus=DiskCorpus::open(&docs,65536,10000).unwrap();
+    let mut seen=[false;3];
+    let mut train_doc=String::new();
+    for i in 0..10000{
+        let doc=format!("Тест {i}");
+        let k=match dataset_split(&doc,42,90,5).unwrap(){DatasetSplit::Train=>0,DatasetSplit::Validation=>1,DatasetSplit::Test=>2};
+        if seen[k]{continue;}
+        let p=Provenance{source:format!("local:test:{i}"),author:"JARVIS test".into(),license:"CC0-1.0".into(),language:"ru".into(),discipline:"test".into()};
+        assert!(matches!(import_text(&mut corpus,&meta,doc.as_bytes(),p).unwrap(),Admission::Accepted(_)));
+        if k==0{train_doc=doc;}
+        seen[k]=true;
+        if seen.iter().all(|&x|x){break;}
+    }
+    assert!(seen.iter().all(|&x|x));
+    drop(corpus);
+    library_pretrain(&docs,&meta,&run,1).unwrap();
+    assert!(run.join("COMPLETE").is_file());
+    assert!(run.join("dataset.jrv").is_file());
+    use jarvis_native_reference::tokenizer::{train_bpe,BpeTrainConfig};
+    let expected=train_bpe([train_doc.as_str()],BpeTrainConfig{target_vocab:512,min_frequency:2,max_corpus_bytes:1024*1024,max_work:100_000_000},&AtomicBool::new(false)).unwrap().tokenizer().unwrap().to_artifact(DIALOGUE_BUDGET).unwrap();
+    assert_eq!(std::fs::read(run.join("tokenizer.jrv")).unwrap(),expected);
+    let report=std::fs::read_to_string(run.join("report.txt")).unwrap();
+    assert!(report.contains("planned_updates=1"));
+    assert!(report.contains("test_loss="));
+    assert_eq!(load_dialogue_bundle(&run.join("epoch-0001.jrv")).unwrap().1.steps(),1);
+    assert!(library_pretrain(&docs,&meta,&run,1).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     let bundle=if args.len()==2 && args[0]=="dialogue-serve"{Some(load_dialogue_bundle(std::path::Path::new(&args[1]))?)}else{None};
     if !args.is_empty() && bundle.is_none(){
+        if args.len()==5 && args[0]=="library-pretrain"{
+            let epochs=args[4].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
+            return library_pretrain(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),std::path::Path::new(&args[3]),epochs);
+        }
         if args.len()==4 && args[0]=="foundation-pretrain"{
             let epochs=args[3].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
             return foundation_pretrain(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),epochs);
@@ -878,7 +1042,7 @@ fn main()->io::Result<()>{
             println!("{}",trained_generate(std::path::Path::new(&args[1]),prompt)?);return Ok(());
         }
         if args.len()==3 && args[0]=="train-resume"{println!("{}",resume_training(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?);return Ok(()); }
-        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
+        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [library-pretrain DOCS META NEW_DIR EPOCHS | train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
         let report=training_experiment(Some(std::path::Path::new(&args[1]))).map_err(|e|io::Error::other(format!("{e:?}")))?;
         println!("{report}");return Ok(());
     }
