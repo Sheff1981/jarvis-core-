@@ -40,6 +40,10 @@ jobs:
             python3 tools/discover_wikisource_pilot.py "$query" | tee -a pilot/discovery.jsonl
             sleep 10
           done
+      - name: Audit staged corpus
+        run: |
+          python3 tools/audit_wikisource_pilot.py pilot > pilot/audit.json
+          cat pilot/audit.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
