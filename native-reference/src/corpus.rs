@@ -789,6 +789,14 @@ mod acquisition_manifest_tests{
         assert!(audit_acquisition_library(&metadata_dir,&originals_dir,0).is_err());
         std::fs::write(originals_dir.join("orphan.original"),b"orphan").unwrap();
         assert!(audit_acquisition_library(&metadata_dir,&originals_dir,10).is_err());
+        let plan=plan_acquisition_recovery(&metadata_dir,&originals_dir,10).unwrap();
+        assert!(plan.invalid_metadata.is_empty());
+        assert_eq!(plan.unreferenced_originals,vec![originals_dir.join("orphan.original")]);
+        assert!(originals_dir.join("orphan.original").exists());
+        std::fs::write(metadata_dir.join("broken.tsv"),b"broken").unwrap();
+        let plan=plan_acquisition_recovery(&metadata_dir,&originals_dir,10).unwrap();
+        assert_eq!(plan.invalid_metadata,vec![metadata_dir.join("broken.tsv")]);
+        assert!(metadata_dir.join("broken.tsv").exists());
         assert!(AcquisitionManifest::from_tsv("invalid").is_err());
         assert_eq!(store_acquisition_metadata(&root,&m,raw.as_bytes()).unwrap(),metadata);
         assert!(store_acquisition_metadata(&root,&m,b"wrong").is_err());
@@ -934,4 +942,43 @@ pub fn audit_acquisition_library(metadata:&std::path::Path,originals:&std::path:
     }
     if !referenced.is_empty(){return Err(io::Error::other("Missing originals"));}
     Ok(AcquisitionAudit{records,originals:count})
+}
+
+#[derive(Debug,PartialEq,Eq)]
+pub struct AcquisitionRecoveryPlan {
+    pub invalid_metadata:Vec<std::path::PathBuf>,
+    pub unreferenced_originals:Vec<std::path::PathBuf>,
+}
+/// Non-destructive recovery inspection. Never deletes or invents provenance.
+/// Run offline; an operator must review the resulting plan.
+pub fn plan_acquisition_recovery(metadata:&std::path::Path,originals:&std::path::Path,max_entries:usize)->io::Result<AcquisitionRecoveryPlan>{
+    use std::collections::BTreeSet;
+    if max_entries==0{return Err(io::Error::other("Invalid recovery budget"));}
+    for root in [metadata,originals]{
+        if !std::fs::symlink_metadata(root)?.is_dir(){return Err(io::Error::other("Invalid acquisition directory"));}
+    }
+    if std::fs::canonicalize(metadata)?==std::fs::canonicalize(originals)?{return Err(io::Error::other("Acquisition directories must be separate"));}
+    let mut referenced=BTreeSet::new();
+    let mut plan=AcquisitionRecoveryPlan{invalid_metadata:Vec::new(),unreferenced_originals:Vec::new()};
+    for (i,entry) in std::fs::read_dir(metadata)?.enumerate(){
+        if i>=max_entries{return Err(io::Error::other("Recovery budget exceeded"));}
+        let path=entry?.path();
+        match audit_acquisition_record(&path,originals){
+            Ok(m)=>{
+                let hash=m.original_sha256.iter().map(|b|format!("{b:02x}")).collect::<String>();
+                referenced.insert(format!("{hash}.original"));
+            }
+            Err(_)=>plan.invalid_metadata.push(path),
+        }
+    }
+    for (i,entry) in std::fs::read_dir(originals)?.enumerate(){
+        if i>=max_entries{return Err(io::Error::other("Recovery budget exceeded"));}
+        let entry=entry?;
+        if !entry.file_type()?.is_file() || !entry.file_name().to_str().is_some_and(|n|referenced.contains(n)){
+            plan.unreferenced_originals.push(entry.path());
+        }
+    }
+    plan.invalid_metadata.sort();
+    plan.unreferenced_originals.sort();
+    Ok(plan)
 }
