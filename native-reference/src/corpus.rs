@@ -798,6 +798,8 @@ mod acquisition_manifest_tests{
         assert_eq!(lineage,acquisition_lineage(&published,&originals_dir,1024).unwrap());
         assert_eq!(lineage.split('\t').count(),5);
         let lineage_root=root.join("lineage");
+        assert!(matches!(import_acquisition_with_lineage(&mut corpus,&corpus_meta,&lineage_root,&published,&originals_dir,&registry,|_|Ok(())).unwrap(),Admission::Duplicate));
+        assert_eq!(std::fs::read_dir(&lineage_root).unwrap().count(),1);
         let lineage_path=store_acquisition_lineage(&lineage_root,&published,&originals_dir,1024).unwrap();
         assert_eq!(std::fs::read_to_string(&lineage_path).unwrap(),lineage);
         assert_eq!(store_acquisition_lineage(&lineage_root,&published,&originals_dir,1024).unwrap(),lineage_path);
@@ -1064,4 +1066,13 @@ pub fn store_acquisition_lineage(root:&std::path::Path,record:&std::path::Path,o
     let path=root.join(format!("{hash}.lineage.tsv"));
     publish_acquisition_file(&path,lineage.as_bytes())?;
     Ok(path)
+}
+
+/// Register source lineage before importing into the training corpus.
+/// A lineage record alone does not certify corpus membership.
+pub fn import_acquisition_with_lineage(corpus:&mut DiskCorpus,corpus_metadata:&std::path::Path,lineage_root:&std::path::Path,record:&std::path::Path,originals:&std::path::Path,registry:&SourceRegistry,quality:impl FnOnce(&str)->io::Result<()>)->io::Result<Admission>{
+    let m=audit_acquisition_record(record,originals)?;
+    if !registry.allows(&m.source.source){return Err(io::Error::other("Source not approved"));}
+    store_acquisition_lineage(lineage_root,record,originals,corpus.max_document_bytes)?;
+    import_acquisition_record(corpus,corpus_metadata,record,originals,registry,quality)
 }
