@@ -1796,6 +1796,16 @@ fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:
             if let Some(batch)=q{trainer.step_batch_scheduled(batch,qa_schedule,DIALOGUE_BUDGET).map_err(err)?;qa_updates+=1;}
             if let Some(batch)=r{trainer.step_batch_scheduled(batch,replay_schedule,DIALOGUE_BUDGET).map_err(err)?;replay_updates+=1;}
         }
+        // QA targets are sparse: deliberately give supervised answer batches
+        // more optimizer updates while retaining complete literacy replay.
+        // This is a fixed, reproducible experimental schedule, not an
+        // independently validated optimal learning rate.
+        for _ in 0..2 {
+            for batch in supervised.chunks(4) {
+                trainer.step_batch_scheduled(batch,qa_schedule,DIALOGUE_BUDGET).map_err(err)?;
+                qa_updates+=1;
+            }
+        }
         println!("Reading balanced updates: QA={qa_updates} replay={replay_updates}");
         let val=eval(&trainer,&val_rows)?;
         let (p,g)=replay(&trainer)?;
