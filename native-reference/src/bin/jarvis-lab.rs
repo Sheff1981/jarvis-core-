@@ -1826,18 +1826,23 @@ fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:
     let test_after=eval(&restored,&test_rows)?;
     let (p_old,g_old)=replay(&baseline)?;
     let (p_new,g_new)=replay(&restored)?;
+    // Separate diagnostic counts: exact-answer pass/fail must remain strict,
+    // but UTF-8 fragments and incorrect predictions need to be observable.
     let mut exact=0;
     let mut valid_utf8=0;
+    let mut generated_nonempty=0usize;
     for row in &test{
         // Important: generated answer, not teacher-forced loss.
         let generated=dialogue_answer(&tok,&restored,&reading_prompt(*row));
         let ok=generated.as_ref().is_ok_and(|s|s.trim()==row.answer);
         if generated.is_ok(){valid_utf8+=1;}
+        if generated.as_ref().is_ok_and(|s|!s.trim().is_empty()){generated_nonempty+=1;}
         if ok{exact+=1;}
         println!("reading held-out question={} answer={} generated={} exact={ok}",row.question,row.answer,generated.unwrap_or_else(|e|format!("<INVALID: {e}>")));
     }
     println!("Reading held-out exact: {exact}/{}; held-out QA loss: {test_before:.6} -> {test_after:.6}; primer loss {p_old:.6} -> {p_new:.6}; grammar loss {g_old:.6} -> {g_new:.6}; chosen epoch {best_epoch}",test.len());
     println!("Reading generation UTF-8 valid: {valid_utf8}/{}",test.len());
+    println!("Reading generation nonempty: {generated_nonempty}/{} (diagnostic only; not a pass)",test.len());
     if test_after>=test_before || p_new>p_old+0.25 || g_new>g_old+0.25{
         return Err(io::Error::other("Reading held-out or retention regression: new bundle NOT published"));
     }
