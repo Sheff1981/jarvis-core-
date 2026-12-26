@@ -54,6 +54,16 @@ fn main()->std::process::ExitCode{
 mod tests{
     use super::*;
     fn args(s:&[&str])->Vec<String>{s.iter().map(|x|x.to_string()).collect()}
+    #[test]fn source_check_cli(){
+        let path=std::env::temp_dir().join(format!("jarvis-registry-cli-{}-{}.tsv",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::write(&path,"id\turl\tlanguage_hint\tdiscipline_hint\tlicense_status\treview_status\tadmission\ntest\thttps://example.org/\tru\tscience\tVERIFIED\tAPPROVED\tALLOW\n").unwrap();
+        let p=path.to_str().unwrap();
+        assert!(run(&args(&["library-source-check",p,"https://example.org/"])).is_ok());
+        assert!(run(&args(&["library-source-check",p,"https://unknown.example/"])).is_err());
+        std::fs::write(&path,"invalid").unwrap();
+        assert!(run(&args(&["library-source-check",p,"https://example.org/"])).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]fn plans(){for profile in ["tiny","billion"]{assert!(run(&args(&["plan",profile,"48"])).is_ok());}}
     #[test]fn rejects(){for s in [&["plan","tiny","0"][..],&["plan","bad","1"],&["init","tiny","1"],&["plan","tiny","65"]]{assert!(run(&args(s)).is_err());}}
 }
