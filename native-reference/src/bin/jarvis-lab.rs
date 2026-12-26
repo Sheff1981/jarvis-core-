@@ -1477,15 +1477,17 @@ fn original_ru_pilot_end_to_end(){
     drop(corpus);
     let epochs=std::env::var("JARVIS_PILOT_EPOCHS").ok().map(|s|s.parse::<usize>().unwrap()).unwrap_or(2);
     assert!((2..=30).contains(&epochs));
-    library_pretrain(&docs,&meta,&output,epochs).unwrap();
+    let scale10m=std::env::var("JARVIS_PILOT_SCALE").ok().as_deref()==Some("10m");
+    let budget=if scale10m{768*1024*1024}else{DIALOGUE_BUDGET};
+    library_pretrain_start_scaled(&docs,&meta,&output,epochs,epochs,16,None,scale10m).unwrap();
     assert!(output.join("COMPLETE").is_file());
     let report=std::fs::read_to_string(output.join("report.txt")).unwrap();
     assert!(report.contains("best_validation_loss=") && report.contains("test_loss="));
-    assert!(load_dialogue_bundle(&output.join("epoch-0002.jrv")).is_ok());
-    let (tok,first)=load_dialogue_bundle(&output.join("epoch-0001.jrv")).unwrap();
-    let (_,second)=load_dialogue_bundle(&output.join("epoch-0002.jrv")).unwrap();
-    let initial=dialogue_trainer(tok.vocab_size()).unwrap();
-    let (_,last)=load_dialogue_bundle(&output.join(format!("epoch-{epochs:04}.jrv"))).unwrap();
+    assert!(load_scaled_bundle(&output.join("epoch-0002.jrv"),budget).is_ok());
+    let (tok,first)=load_scaled_bundle(&output.join("epoch-0001.jrv"),budget).unwrap();
+    let (_,second)=load_scaled_bundle(&output.join("epoch-0002.jrv"),budget).unwrap();
+    let initial=if scale10m{scaled_trainer(DecoderLayout{vocab:tok.vocab_size() as u64,..DecoderLayout::PILOT_10M},256*1024*1024)}else{dialogue_trainer(tok.vocab_size())}.unwrap();
+    let (_,last)=load_scaled_bundle(&output.join(format!("epoch-{epochs:04}.jrv")),budget).unwrap();
     let mut samples=String::new();
     for prompt in ["Математика изучает","Робот использует","Научный эксперимент","Земля вращается"]{
         for (stage,model) in [("initial",&initial),("epoch1",&first),("epoch2",&second),("final",&last)]{
