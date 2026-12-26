@@ -784,7 +784,10 @@ mod acquisition_manifest_tests{
         let originals_dir=root.join("originals");
         let metadata_dir=root.join("metadata");
         store_acquisition_original(&originals_dir,&m,raw.as_bytes()).unwrap();
-        store_acquisition_metadata(&metadata_dir,&m,raw.as_bytes()).unwrap();
+        let published=commit_acquisition(&metadata_dir,&originals_dir,&m,raw.as_bytes()).unwrap();
+        assert_eq!(commit_acquisition(&metadata_dir,&originals_dir,&m,raw.as_bytes()).unwrap(),published);
+        assert!(commit_acquisition(&metadata_dir,&originals_dir,&m,b"wrong").is_err());
+        assert!(commit_acquisition(&originals_dir,&originals_dir,&m,raw.as_bytes()).is_err());
         assert_eq!(audit_acquisition_library(&metadata_dir,&originals_dir,10).unwrap(),AcquisitionAudit{records:1,originals:1});
         assert!(audit_acquisition_library(&metadata_dir,&originals_dir,0).is_err());
         std::fs::write(originals_dir.join("orphan.original"),b"orphan").unwrap();
@@ -981,4 +984,25 @@ pub fn plan_acquisition_recovery(metadata:&std::path::Path,originals:&std::path:
     plan.invalid_metadata.sort();
     plan.unreferenced_originals.sort();
     Ok(plan)
+}
+
+/// Publish original before metadata. Retain the original on failure so a retry
+/// can complete publication without destroying evidence. Single writer only.
+pub fn commit_acquisition(metadata:&std::path::Path,originals:&std::path::Path,manifest:&AcquisitionManifest,bytes:&[u8])->io::Result<std::path::PathBuf>{
+    if !manifest.verify_original(bytes){return Err(io::Error::other("Original integrity mismatch"));}
+    let record=manifest.to_tsv()?;
+    AcquisitionManifest::from_tsv(&record)?;
+    for root in [metadata,originals]{
+        std::fs::create_dir_all(root)?;
+        if !std::fs::symlink_metadata(root)?.is_dir(){return Err(io::Error::other("Invalid acquisition directory"));}
+    }
+    let meta_root=std::fs::canonicalize(metadata)?;
+    let original_root=std::fs::canonicalize(originals)?;
+    if meta_root.starts_with(&original_root) || original_root.starts_with(&meta_root){
+        return Err(io::Error::other("Acquisition directories must be disjoint"));
+    }
+    store_acquisition_original(originals,manifest,bytes)?;
+    let path=store_acquisition_metadata(metadata,manifest,bytes)?;
+    audit_acquisition_record(&path,originals)?;
+    Ok(path)
 }
