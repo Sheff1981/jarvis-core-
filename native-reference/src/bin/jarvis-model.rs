@@ -161,7 +161,14 @@ mod tests{
         assert_eq!(m.source.author,"UNKNOWN");
         assert_eq!(std::fs::read_dir(&originals).unwrap().count(),1);
         assert_eq!(std::fs::read_dir(&meta).unwrap().count(),1);
+        let docs=root.join("docs");let corpus_meta=root.join("corpus-meta");let lineage=root.join("lineage");
+        let import=args(&["library-import-acquired",registry.to_str().unwrap(),docs.to_str().unwrap(),corpus_meta.to_str().unwrap(),lineage.to_str().unwrap(),record.to_str().unwrap(),originals.to_str().unwrap()]);
+        assert!(run(&import).is_ok());
+        assert!(run(&import).is_ok());
+        assert_eq!(std::fs::read_dir(&docs).unwrap().count(),1);
+        assert_eq!(std::fs::read_dir(&lineage).unwrap().count(),1);
         std::fs::write(&record,b"corrupt").unwrap();
+        assert!(run(&import).is_err());
         assert!(run(&audit).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
