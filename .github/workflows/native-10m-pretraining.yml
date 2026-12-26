@@ -12,13 +12,13 @@ permissions:
 jobs:
   original-russian-pretraining:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: Train on original Russian educational prose and evaluate held-out splits
         working-directory: native-reference
         env:
-          JARVIS_PILOT_EPOCHS: '2'
+          JARVIS_PILOT_EPOCHS: '10'
           JARVIS_PILOT_SCALE: '10m'
           JARVIS_PILOT_EXPORT: ${{ runner.temp }}/jarvis-10m-pilot
         run: cargo test --release --bin jarvis-lab original_ru_pilot_end_to_end -- --nocapture
