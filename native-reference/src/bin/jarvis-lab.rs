@@ -1448,11 +1448,12 @@ fn creator_integrate(input:&std::path::Path,output:&std::path::Path,epochs:usize
         let creator=loss(&t,&new_valid)?;
         // Rank only on validation: balance creator learning against general-language retention.
         let score=creator+(general-old_valid_base).max(0.0)*4.0;
+        let v=answers(&t,valid);
+        let retention_ok=retained(&old_valid_answers,&v);
         let mut candidate=false;
         if general<=old_valid_base+TOLERANCE && replay<=old_train_base+TOLERANCE && creator<new_valid_base && score<best_score{
-            let v=answers(&t,valid);
             let c=answers(&t,CREATOR_VALIDATION);
-            if retained(&old_valid_answers,&v) && hits(&c)==c.len(){
+            if retention_ok && hits(&c)==c.len(){
                 best_loss=creator;
                 best_score=score;
                 chosen_epoch=epoch;
@@ -1460,13 +1461,13 @@ fn creator_integrate(input:&std::path::Path,output:&std::path::Path,epochs:usize
                 candidate=true;
             }
         }
-        let rollback=general>old_valid_base+TOLERANCE || replay>old_train_base+TOLERANCE;
+        let rollback=!retention_ok || general>old_valid_base+TOLERANCE || replay>old_train_base+TOLERANCE;
         if rollback {
             t=FullModelTrainer::from_checkpoint(&before,DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?;
             rejected+=1;
             rate=(rate*0.5).max(0.000001);
         }
-        println!("personalize epoch={epoch} general_val={general:.6} replay={replay:.6} creator_val={creator:.6} selected={candidate} rollback={rollback} rejected={rejected} next_rate={rate:.8}");
+        println!("personalize epoch={epoch} general_val={general:.6} replay={replay:.6} creator_val={creator:.6} selected={candidate} retention_ok={retention_ok} rollback={rollback} rejected={rejected} next_rate={rate:.8}");
     }
     let bytes=best.ok_or_else(||io::Error::other("No checkpoint met creator and general validation gates; original unchanged"))?;
     drop(t);
