@@ -5,6 +5,9 @@ on:
     paths:
       - tools/acquire_wikisource_pilot.py
       - tools/discover_wikisource_pilot.py
+      - tools/audit_wikisource_pilot.py
+      - tools/test_audit_wikisource_pilot.py
+      - native-reference/corpora/PILOT_REVIEW.tsv
       - .github/workflows/native-library-pilot.yml
   workflow_dispatch:
 permissions:
@@ -15,6 +18,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: Test review gate
+        run: python3 -m unittest discover -s tools -p test_audit_wikisource_pilot.py
       - name: Acquire one candidate
         run: |
           mkdir -p pilot
@@ -42,7 +47,7 @@ jobs:
           done
       - name: Audit staged corpus
         run: |
-          python3 tools/audit_wikisource_pilot.py pilot > pilot/audit.json
+          python3 tools/audit_wikisource_pilot.py pilot native-reference/corpora/PILOT_REVIEW.tsv > pilot/audit.json
           cat pilot/audit.json
       - uses: actions/upload-artifact@v4
         if: always()
