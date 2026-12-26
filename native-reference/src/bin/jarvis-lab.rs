@@ -1412,10 +1412,122 @@ fn creator_training_and_address(){
     assert_eq!(creator_address("Привет, Создатель!"),"Привет, Создатель!");
 }
 
+
+// Original Russian reading primer. Text is used for causal next-token prediction,
+// not as a claim that the model learns to read or understand like a child.
+const PRIMER:&str=include_str!("../../corpora/primer-ru-v1/primer.tsv");
+type PrimerRows<'a>=Vec<(usize,&'a str)>;
+fn primer_splits(data:&str)->io::Result<[PrimerRows<'_>;3]>{
+    let mut splits:[PrimerRows<'_>;3]=std::array::from_fn(|_|Vec::new());
+    let mut seen=std::collections::BTreeSet::new();
+    let mut count=[[0usize;5];3];
+    for line in data.lines().filter(|l|!l.trim().is_empty() && !l.starts_with('#')){
+        let mut parts=line.splitn(3,'\t');
+        let split=match parts.next(){Some("train")=>0,Some("validation")=>1,Some("test")=>2,_=>return Err(io::Error::other("Invalid primer split"))};
+        let stage=parts.next().ok_or_else(||io::Error::other("Missing primer stage"))?.parse::<usize>().map_err(io::Error::other)?;
+        let doc=parts.next().ok_or_else(||io::Error::other("Missing primer text"))?;
+        if !(1..=5).contains(&stage) || doc.trim().is_empty() || doc.chars().any(char::is_control){return Err(io::Error::other("Invalid primer row"));}
+        let key=doc.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        if !seen.insert(key){return Err(io::Error::other("Duplicate primer document"));}
+        count[split][stage-1]+=1;
+        splits[split].push((stage,doc));
+    }
+    if count.iter().flatten().any(|&n|n==0){return Err(io::Error::other("Primer stage or split missing"));}
+    for rows in &mut splits{rows.sort_by_key(|r|r.0);}
+    Ok(splits)
+}
+fn primer_train(phase_epochs:usize,output:&std::path::Path)->io::Result<()>{
+    use jarvis_native_reference::{tokenizer::{train_bpe,BpeTrainConfig,BpeStop},training::FullModelTrainer};
+    if !(1..=10).contains(&phase_epochs) || output.exists(){return Err(io::Error::other("Invalid phase epochs or output exists"));}
+    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    let [train,valid,test]=primer_splits(PRIMER)?;
+    let learned=train_bpe(train.iter().map(|r|r.1),BpeTrainConfig{target_vocab:512,min_frequency:2,max_corpus_bytes:1024*1024,max_work:100_000_000},&AtomicBool::new(false)).map_err(err)?;
+    if matches!(learned.stop,BpeStop::WorkLimit|BpeStop::Cancelled){return Err(io::Error::other("Primer tokenizer incomplete"));}
+    let tok=learned.tokenizer().map_err(err)?;
+    let artifact=tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?;
+    let mut trainer=dialogue_trainer(tok.vocab_size()).map_err(err)?;
+    let evaluate=|t:&FullModelTrainer,rows:&[(usize,&str)],stage:Option<usize>|->io::Result<(f64,f64,u64)>{
+        let mut loss=0.0;let mut accuracy=0.0;let mut tokens=0u64;
+        for &(level,doc) in rows{
+            if stage.is_some_and(|s|s!=level){continue;}
+            tokens+=pretrain_windows(&tok,doc,|ids,targets|{
+                let m=t.evaluate(ids,targets,DIALOGUE_BUDGET).map_err(err)?;
+                loss+=m.loss*m.supervised_tokens as f64;
+                accuracy+=m.accuracy*m.supervised_tokens as f64;
+                Ok(())
+            })?;
+        }
+        let (loss,accuracy)=(loss/tokens as f64,accuracy/tokens as f64);
+        if tokens==0 || !loss.is_finite() || !accuracy.is_finite(){return Err(io::Error::other("Invalid primer evaluation"));}
+        Ok((loss,accuracy,tokens))
+    };
+    let (baseline,_,_)=evaluate(&trainer,&valid,None)?;
+    let mut report=format!("JARVIS original Russian primer: parameters={} vocab={} train_documents={} validation_documents={} test_documents={}\nBaseline validation loss={baseline:.6}\n",trainer.parameter_count(),tok.vocab_size(),train.len(),valid.len(),test.len());
+    let mut best=None;
+    let mut best_loss=baseline;
+    let mut best_epoch=0usize;
+    let mut total_tokens=0u64;
+    let mut epoch=0usize;
+    for stage in 1..=5{
+        for _ in 0..phase_epochs{
+            epoch+=1;
+            let mut tokens=0u64;
+            // Each phase unlocks new material and replays all earlier material.
+            for &(level,doc) in &train{
+                if level>stage{continue;}
+                tokens+=pretrain_windows(&tok,doc,|ids,targets|{
+                    trainer.step(ids,targets,DIALOGUE_BUDGET).map_err(err)?;
+                    Ok(())
+                })?;
+            }
+            total_tokens=total_tokens.checked_add(tokens).ok_or_else(||io::Error::other("Token count overflow"))?;
+            let (loss,accuracy,_)=evaluate(&trainer,&valid,None)?;
+            let line=format!("stage={stage} epoch={epoch} updates={} tokens={tokens} validation_loss={loss:.6} token_accuracy={accuracy:.6}\n",trainer.steps());
+            print!("{line}");report.push_str(&line);
+            // Do not select a checkpoint before all five stages were introduced.
+            if stage==5 && loss<best_loss{
+                best_loss=loss;best_epoch=epoch;
+                best=Some(trainer.checkpoint_bytes(DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?);
+            }
+        }
+    }
+    let bytes=best.ok_or_else(||io::Error::other("Primer validation did not improve"))?;
+    drop(trainer);
+    let restored=FullModelTrainer::from_checkpoint(&bytes,DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    if evaluate(&restored,&valid,None)?.0.to_bits()!=best_loss.to_bits(){return Err(io::Error::other("Primer restored loss mismatch"));}
+    // The test split is first evaluated after model selection. The untrained
+    // comparator is recreated from the same deterministic initialization.
+    let untrained=dialogue_trainer(tok.vocab_size()).map_err(err)?;
+    let (test_before,acc_before,test_tokens)=evaluate(&untrained,&test,None)?;
+    let (test_after,acc_after,_)=evaluate(&restored,&test,None)?;
+    report.push_str(&format!("Selected epoch={best_epoch} updates={} total_training_tokens={total_tokens}\nValidation loss={baseline:.6} -> {best_loss:.6}\nTest tokens={test_tokens} loss={test_before:.6} -> {test_after:.6} perplexity={:.6} -> {:.6} token_accuracy={acc_before:.6} -> {acc_after:.6}\n",restored.steps(),test_before.exp(),test_after.exp()));
+    for stage in 1..=5{
+        let (before,_,_)=evaluate(&untrained,&test,Some(stage))?;
+        let (after,acc,n)=evaluate(&restored,&test,Some(stage))?;
+        report.push_str(&format!("test_stage={stage} tokens={n} loss={before:.6} -> {after:.6} token_accuracy={acc:.6}\n"));
+    }
+    print!("{report}");
+    if test_after>=test_before{return Err(io::Error::other("Held-out primer loss did not improve; no bundle published"));}
+    save_dialogue_bundle(output,&artifact,&bytes)?;
+    println!("PASS: primer bundle published");
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn primer_splits_are_complete_and_disjoint(){
+    let rows=primer_splits(PRIMER).unwrap();
+    assert_eq!(rows.iter().map(Vec::len).collect::<Vec<_>>(),vec![30,5,5]);
+    assert!(primer_splits(&format!("{PRIMER}\ntest\t1\t{}",rows[0][0].1)).is_err());
+}
+
 fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     let bundle=if args.len()==2 && args[0]=="dialogue-serve"{Some(load_dialogue_bundle(std::path::Path::new(&args[1]))?)}else{None};
     if !args.is_empty() && bundle.is_none(){
+        if args.len()==3 && args[0]=="primer-train"{
+            let epochs=args[1].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
+            return primer_train(epochs,std::path::Path::new(&args[2]));
+        }
         if args.len()==4 && args[0]=="creator-integrate"{
             let epochs=args[3].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
             println!("{}",creator_integrate(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),epochs)?);
@@ -1521,7 +1633,7 @@ fn main()->io::Result<()>{
             println!("{}",trained_generate(std::path::Path::new(&args[1]),prompt)?);return Ok(());
         }
         if args.len()==3 && args[0]=="train-resume"{println!("{}",resume_training(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?);return Ok(()); }
-        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [creator-integrate INPUT OUTPUT EPOCHS | creator-train EPOCHS OUTPUT | creator-chat BUNDLE | library-pretrain DOCS META NEW_DIR EPOCHS | library-pretrain-pause DOCS META NEW_DIR EPOCHS STOP_AFTER | library-pretrain-resume OLD_RUN NEW_DIR [INTERVAL] | library-pretrain-steps DOCS META NEW_DIR EPOCHS INTERVAL STOP_STEP_OR_0 | train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
+        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [primer-train EPOCHS_PER_STAGE OUTPUT | creator-integrate INPUT OUTPUT EPOCHS | creator-train EPOCHS OUTPUT | creator-chat BUNDLE | library-pretrain DOCS META NEW_DIR EPOCHS | library-pretrain-pause DOCS META NEW_DIR EPOCHS STOP_AFTER | library-pretrain-resume OLD_RUN NEW_DIR [INTERVAL] | library-pretrain-steps DOCS META NEW_DIR EPOCHS INTERVAL STOP_STEP_OR_0 | train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
         let report=training_experiment(Some(std::path::Path::new(&args[1]))).map_err(|e|io::Error::other(format!("{e:?}")))?;
         println!("{report}");return Ok(());
     }
