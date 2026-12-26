@@ -797,6 +797,12 @@ mod acquisition_manifest_tests{
         let lineage=acquisition_lineage(&published,&originals_dir,1024).unwrap();
         assert_eq!(lineage,acquisition_lineage(&published,&originals_dir,1024).unwrap());
         assert_eq!(lineage.split('\t').count(),5);
+        let lineage_root=root.join("lineage");
+        let lineage_path=store_acquisition_lineage(&lineage_root,&published,&originals_dir,1024).unwrap();
+        assert_eq!(std::fs::read_to_string(&lineage_path).unwrap(),lineage);
+        assert_eq!(store_acquisition_lineage(&lineage_root,&published,&originals_dir,1024).unwrap(),lineage_path);
+        std::fs::write(&lineage_path,b"corrupt").unwrap();
+        assert!(store_acquisition_lineage(&lineage_root,&published,&originals_dir,1024).is_err());
         assert!(acquisition_lineage(&published,&originals_dir,1).is_err());
         assert!(audit_acquisition_library(&metadata_dir,&originals_dir,0).is_err());
         std::fs::write(originals_dir.join("orphan.original"),b"orphan").unwrap();
@@ -1047,4 +1053,15 @@ pub fn acquisition_lineage(record:&std::path::Path,originals:&std::path::Path,ma
     let digest=crate::training::checkpoint::sha256(normalized.as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>();
     let record_digest=crate::training::checkpoint::sha256(m.to_tsv()?.as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>();
     Ok(format!("JRVLINEAGE1\t{record_digest}\t{hash}\t{digest}\t{}",normalized.len()))
+}
+
+/// Persist the reproducible lineage proof without replacing existing evidence.
+pub fn store_acquisition_lineage(root:&std::path::Path,record:&std::path::Path,originals:&std::path::Path,max_document_bytes:usize)->io::Result<std::path::PathBuf>{
+    let lineage=acquisition_lineage(record,originals,max_document_bytes)?;
+    std::fs::create_dir_all(root)?;
+    if !std::fs::symlink_metadata(root)?.is_dir(){return Err(io::Error::other("Invalid lineage directory"));}
+    let hash=crate::training::checkpoint::sha256(lineage.as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>();
+    let path=root.join(format!("{hash}.lineage.tsv"));
+    publish_acquisition_file(&path,lineage.as_bytes())?;
+    Ok(path)
 }
