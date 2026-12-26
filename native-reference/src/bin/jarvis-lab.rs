@@ -1865,7 +1865,8 @@ fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:
     };
     // Additional synthetic extraction curriculum: disjoint from evaluation stories.
     // Vary both the object and its location, so a fixed answer cannot solve all examples.
-    let mut train_rows=qa(&train)?;
+    let original_rows=qa(&train)?;
+    let mut train_rows=Vec::new();
     for (name,object,place) in [
         ("Антон","блокнот","на столе"),("Елена","телефон","на полке"),
         ("Игорь","фонарик","в шкафу"),("Тамара","пакет","в коридоре"),
@@ -1894,7 +1895,9 @@ fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:
             train_rows.push(bpe_instruction(&tok,&prompt,&answer,trainer.config().max_context).map_err(err)?);
         }
     }
-    println!("Reading supervised examples including extraction curriculum: {}",train_rows.len());
+    let foundation_count=train_rows.len();
+    train_rows.extend(original_rows);
+    println!("Reading supervised examples including extraction curriculum: {}; foundation={foundation_count}",train_rows.len());
     let val_rows=qa(&valid)?;
     let test_rows=qa(&test)?;
     let eval=|t:&FullModelTrainer,rows:&[(Vec<usize>,Vec<Option<usize>>)]|->io::Result<f64>{
@@ -1929,7 +1932,9 @@ fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:
         let qa_schedule=jarvis_native_reference::training::LearningRateSchedule{peak:0.0003,minimum:0.0003,warmup_steps:0,total_steps:1};
         let replay_schedule=jarvis_native_reference::training::LearningRateSchedule{peak:0.0001,minimum:0.0001,warmup_steps:0,total_steps:1};
         let mut supervised=Vec::new();
-        for (ids,targets) in &train_rows{
+        let active_rows=if epoch==1 { &train_rows[..foundation_count] } else { &train_rows[..] };
+        println!("Reading curriculum epoch={epoch} active_examples={}",active_rows.len());
+        for (ids,targets) in active_rows{
             supervised.push(jarvis_native_reference::corpus::TrainingWindow{inputs:ids.clone(),targets:targets.clone()});
         }
         let mut replay_windows=Vec::new();
