@@ -1724,6 +1724,22 @@ fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:
             train_rows.push(bpe_instruction(&tok,&prompt,answer,trainer.config().max_context).map_err(err)?);
         }
     }
+    // Contrastive pairs: identical question, changed evidence, changed answer.
+    // These are training-only templates; the existing validation/test sets stay frozen.
+    for (name,verb,objects) in [
+        ("Артём","купил",["мяч","рюкзак","зонт","часы"]),
+        ("Полина","нашла",["монету","пуговицу","заколку","игрушку"]),
+        ("Денис","принёс",["письмо","пакет","журнал","цветок"]),
+        ("Алёна","выбрала",["книгу","сумку","ручку","открытку"])
+    ]{
+        for object in objects{
+            let prompt=format!("Прочитай рассказ: {name} {verb} {object}. Потом наступил вечер.\nВопрос: Что {name} {verb}?");
+            let mut chars=object.chars();
+            let first=chars.next().ok_or_else(||io::Error::other("Empty object"))?;
+            let answer=format!("{}{}.",first.to_uppercase(),chars.as_str());
+            train_rows.push(bpe_instruction(&tok,&prompt,&answer,trainer.config().max_context).map_err(err)?);
+        }
+    }
     println!("Reading supervised examples including extraction curriculum: {}",train_rows.len());
     let val_rows=qa(&valid)?;
     let test_rows=qa(&test)?;
