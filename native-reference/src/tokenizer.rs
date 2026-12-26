@@ -363,6 +363,24 @@ mod tests{
         assert_eq!(t.decode(&ids,1000).unwrap(),text);
         assert!(matches!(t.decode(&[SYSTEM],1),Err(Error::Shape)));
     }
+    #[test] fn exhaustive_unicode_scalar_roundtrip(){
+        let tok=ByteBpe::new(&[]).unwrap();
+        let mut chunk=String::new();
+        for code in 0..=0x10ffff_u32 {
+            if let Some(ch)=char::from_u32(code){
+                chunk.push(ch);
+                if chunk.len()>=1024 {
+                    let ids=tok.encode(&chunk,4096).unwrap();
+                    assert!(ids.iter().all(|&id|!is_special(id)));
+                    assert_eq!(tok.decode(&ids,4096).unwrap(),chunk);
+                    chunk.clear();
+                }
+            }
+        }
+        let ids=tok.encode(&chunk,4096).unwrap();
+        assert_eq!(tok.decode(&ids,4096).unwrap(),chunk);
+    }
+
     #[test] fn exact_merge_order_and_overlap(){
         let a=b'a' as usize;let b=b'b' as usize;
         let t=ByteBpe::new(&[(a,b),(FIRST_MERGE,a),(a,a)]).unwrap();
