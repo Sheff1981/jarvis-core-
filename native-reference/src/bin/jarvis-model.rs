@@ -1,9 +1,19 @@
 #![forbid(unsafe_code)]
 use jarvis_native_reference::{parameters::{DecoderLayout,DType},memory_planner,checkpoint};
 use std::path::Path;
-const HELP:&str="jarvis-model plan <tiny|billion> <chunk-MiB>\njarvis-model init <tiny|billion> <chunk-MiB> <path> <seed>\njarvis-model verify <tiny|billion> <chunk-MiB> <path>";
+const HELP:&str="jarvis-model plan <tiny|billion> <chunk-MiB>\njarvis-model init <tiny|billion> <chunk-MiB> <path> <seed>\njarvis-model verify <tiny|billion> <chunk-MiB> <path>\njarvis-model library-source-check <registry.tsv> <source-url>";
 fn run(args:&[String])->Result<(),String>{
     if args.len()==1 && args[0]=="--help"{println!("{HELP}");return Ok(());}
+    if args.len()==3 && args[0]=="library-source-check"{
+        use std::io::Read;
+        let file=std::fs::File::open(&args[1]).map_err(|e|e.to_string())?;
+        let mut registry=String::new();
+        file.take(1024*1024+1).read_to_string(&mut registry).map_err(|e|e.to_string())?;
+        let registry=jarvis_native_reference::corpus::SourceRegistry::from_tsv(&registry).map_err(|e|e.to_string())?;
+        if !registry.allows(&args[2]){return Err("source not approved".into());}
+        println!("PASS source approved");
+        return Ok(());
+    }
     let command=args.first().map(String::as_str).ok_or(HELP)?;
     let count=match command{"plan"=>3,"init"=>5,"verify"=>4,_=>return Err(HELP.into())};
     if args.len()!=count{return Err(HELP.into());}
