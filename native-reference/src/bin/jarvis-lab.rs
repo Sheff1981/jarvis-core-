@@ -1393,7 +1393,9 @@ fn original_ru_pilot_end_to_end(){
     assert!(splits[0]>=25 && splits[1]>=2 && splits[2]>=2,"Insufficient independent evaluation data: {splits:?}");
     assert_eq!(audit_library(&corpus,&meta).unwrap(),42);
     drop(corpus);
-    library_pretrain(&docs,&meta,&output,2).unwrap();
+    let epochs=std::env::var("JARVIS_PILOT_EPOCHS").ok().map(|s|s.parse::<usize>().unwrap()).unwrap_or(2);
+    assert!((2..=30).contains(&epochs));
+    library_pretrain(&docs,&meta,&output,epochs).unwrap();
     assert!(output.join("COMPLETE").is_file());
     let report=std::fs::read_to_string(output.join("report.txt")).unwrap();
     assert!(report.contains("best_validation_loss=") && report.contains("test_loss="));
@@ -1401,9 +1403,10 @@ fn original_ru_pilot_end_to_end(){
     let (tok,first)=load_dialogue_bundle(&output.join("epoch-0001.jrv")).unwrap();
     let (_,second)=load_dialogue_bundle(&output.join("epoch-0002.jrv")).unwrap();
     let initial=dialogue_trainer(tok.vocab_size()).unwrap();
+    let (_,last)=load_dialogue_bundle(&output.join(format!("epoch-{epochs:04}.jrv"))).unwrap();
     let mut samples=String::new();
     for prompt in ["Математика изучает","Робот использует","Научный эксперимент","Земля вращается"]{
-        for (stage,model) in [("initial",&initial),("epoch1",&first),("epoch2",&second)]{
+        for (stage,model) in [("initial",&initial),("epoch1",&first),("epoch2",&second),("final",&last)]{
             for (mode,k,temp) in [("greedy",1,1.0),("top-k-20",20,0.8),("top-k-50",50,1.0)]{
                 let answer=prose_continue(&tok,model,prompt,k,temp,42).unwrap();
                 assert_eq!(answer,prose_continue(&tok,model,prompt,k,temp,42).unwrap());
