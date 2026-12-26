@@ -1112,6 +1112,9 @@ fn library_remove_partial(root:&std::path::Path,step:u64)->io::Result<()>{
     std::fs::remove_file(root.join(format!("step-{step:012}.jrv")))
 }
 fn run_library_pretrain(output:&std::path::Path,dataset:&[u8],artifact:&[u8],epochs:usize,stop_after:usize,source:Option<&std::path::Path>,checkpoint_every:u64,stop_step:Option<u64>)->io::Result<()> {
+    run_library_pretrain_scaled(output,dataset,artifact,epochs,stop_after,source,checkpoint_every,stop_step,false)
+}
+fn run_library_pretrain_scaled(output:&std::path::Path,dataset:&[u8],artifact:&[u8],epochs:usize,stop_after:usize,source:Option<&std::path::Path>,checkpoint_every:u64,stop_step:Option<u64>,scale10m:bool)->io::Result<()> {
     use jarvis_native_reference::{
         corpus::{DatasetSplit,LoaderStats,load_training_batches},
         training::{FullModelTrainer,LearningRateSchedule},
@@ -1125,7 +1128,9 @@ fn run_library_pretrain(output:&std::path::Path,dataset:&[u8],artifact:&[u8],epo
     if !(1..=100).contains(&epochs) || !(1..=epochs).contains(&stop_after){return Err(io::Error::other("Invalid epoch plan"));}
     let tok=ByteBpe::from_artifact(artifact).map_err(err)?;
     if tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?!=artifact{return Err(io::Error::other("Noncanonical tokenizer"));}
+    let budget=if scale10m{768*1024*1024}else{DIALOGUE_BUDGET};
     let plan=format!("JRVLIB01 {} {} {} 42 64 4 0.001 0.0001\n",epochs,library_digest(dataset),library_digest(artifact));
+    let plan=if scale10m{format!("{} scale=10m\n",plan.trim_end())}else{plan};
     let plan_hash=library_digest(plan.as_bytes());
     if let Some(src)=source{
         if library_read(&src.join("plan.txt"),1024)?!=plan.as_bytes(){return Err(io::Error::other("Run identity mismatch"));}
@@ -1142,12 +1147,13 @@ fn run_library_pretrain(output:&std::path::Path,dataset:&[u8],artifact:&[u8],epo
     if checkpoint_every==0 || stop_step.is_some_and(|step|step==0 || step>train_stats.batches*stop_after as u64){
         return Err(io::Error::other("Invalid batch checkpoint or pause interval"));
     }
-    let mut trainer=dialogue_trainer(tok.vocab_size()).map_err(err)?;
+    let mut trainer=if scale10m{scaled_trainer(DecoderLayout{vocab:tok.vocab_size() as u64,..DecoderLayout::PILOT_10M},256*1024*1024)}else{dialogue_trainer(tok.vocab_size())}.map_err(err)?;
+    let expected_parameters=trainer.parameter_count();
     let evaluate=|t:&FullModelTrainer,kind,expected:&LoaderStats|->io::Result<f64>{
         let mut sum=0.0;let mut targets=0u64;
         let stats=scan(kind,&mut |batch|{
             for window in batch{
-                let m=t.evaluate(&window.inputs,&window.targets,DIALOGUE_BUDGET).map_err(err)?;
+                let m=t.evaluate(&window.inputs,&window.targets,budget).map_err(err)?;
                 sum+=m.loss*m.supervised_tokens as f64;
                 targets+=m.supervised_tokens as u64;
             }
@@ -1179,13 +1185,13 @@ fn run_library_pretrain(output:&std::path::Path,dataset:&[u8],artifact:&[u8],epo
             let loss=f64::from_bits(u64::from_str_radix(items[5],16).map_err(io::Error::other)?);
             let name=format!("epoch-{epoch:04}.jrv");
             let path=src.join(&name);
-            let bytes=library_read(&path,DIALOGUE_BUDGET)?;
+            let bytes=library_read(&path,budget)?;
             if !train_loss.is_finite() || !loss.is_finite() || raw!=record(epoch,&bytes,train_loss,loss).as_bytes(){
                 return Err(io::Error::other("Epoch record integrity mismatch"));
             }
-            let (restored_tok,restored)=load_dialogue_bundle(&path)?;
+            let (restored_tok,restored)=load_scaled_bundle(&path,budget)?;
             let step=train_stats.batches*epoch as u64;
-            if restored_tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?!=artifact || restored.steps()!=step
+            if restored_tok.to_artifact(budget).map_err(err)?!=artifact || restored.parameter_count()!=expected_parameters || restored.steps()!=step
                 || restored.optimizer_config().learning_rate.to_bits()!=schedule.rate(step).map_err(err)?.to_bits()
                 || evaluate(&restored,DatasetSplit::Validation,&validation_stats)?.to_bits()!=loss.to_bits(){
                 return Err(io::Error::other("Resume checkpoint mismatch"));
@@ -1219,7 +1225,7 @@ fn run_library_pretrain(output:&std::path::Path,dataset:&[u8],artifact:&[u8],epo
             let targets=items[4].parse::<u64>().map_err(io::Error::other)?;
             let loss_sum=f64::from_bits(u64::from_str_radix(items[5],16).map_err(io::Error::other)?);
             let path=src.join(format!("step-{step:012}.jrv"));
-            let bytes=library_read(&path,DIALOGUE_BUDGET)?;
+            let bytes=library_read(&path,budget)?;
             if !loss_sum.is_finite() || loss_sum<0.0 || raw!=partial_record(step,&bytes,targets,loss_sum).as_bytes(){
                 return Err(io::Error::other("Partial checkpoint integrity mismatch"));
             }
@@ -1229,9 +1235,9 @@ fn run_library_pretrain(output:&std::path::Path,dataset:&[u8],artifact:&[u8],epo
                 if pos<=step-base{prefix_targets+=batch.iter().map(|w|w.targets.iter().filter(|x|x.is_some()).count() as u64).sum::<u64>();}
                 Ok(())
             })?;
-            let (restored_tok,restored)=load_dialogue_bundle(&path)?;
-            if targets==0 || targets!=prefix_targets || restored.steps()!=step
-                || restored_tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?!=artifact
+            let (restored_tok,restored)=load_scaled_bundle(&path,budget)?;
+            if targets==0 || targets!=prefix_targets || restored.parameter_count()!=expected_parameters || restored.steps()!=step
+                || restored_tok.to_artifact(budget).map_err(err)?!=artifact
                 || restored.optimizer_config().learning_rate.to_bits()!=schedule.rate(step).map_err(err)?.to_bits(){
                 return Err(io::Error::other("Partial checkpoint cursor mismatch"));
             }
@@ -1248,12 +1254,12 @@ fn run_library_pretrain(output:&std::path::Path,dataset:&[u8],artifact:&[u8],epo
         for epoch in 1..=completed{
             let name=format!("epoch-{epoch:04}.jrv");
             let marker=format!("epoch-{epoch:04}.record");
-            library_publish(&output.join(&name),&library_read(&src.join(&name),DIALOGUE_BUDGET)?)?;
+            library_publish(&output.join(&name),&library_read(&src.join(&name),budget)?)?;
             library_publish(&output.join(&marker),&library_read(&src.join(&marker),1024)?)?;
         }
         if let Some((step,_,_))=partial{
             for name in [format!("step-{step:012}.jrv"),format!("step-{step:012}.record")]{
-                library_publish(&output.join(&name),&library_read(&src.join(&name),DIALOGUE_BUDGET)?)?;
+                library_publish(&output.join(&name),&library_read(&src.join(&name),budget)?)?;
             }
         }
     }
@@ -1265,15 +1271,15 @@ fn run_library_pretrain(output:&std::path::Path,dataset:&[u8],artifact:&[u8],epo
         let stats=scan(DatasetSplit::Train,&mut |batch|{
             position+=1;
             if position<=skip || paused{return Ok(());}
-            let step=trainer.step_batch_scheduled(batch,schedule,DIALOGUE_BUDGET).map_err(err)?;
+            let step=trainer.step_batch_scheduled(batch,schedule,budget).map_err(err)?;
             loss_sum+=step.metrics.loss*step.metrics.supervised_tokens as f64;
             targets+=step.metrics.supervised_tokens as u64;
             if step.step!=base+position || !loss_sum.is_finite(){return Err(io::Error::other("Invalid batch cursor"));}
             if position<train_stats.batches && (step.step%checkpoint_every==0 || stop_step==Some(step.step)){
                 let path=output.join(format!("step-{:012}.jrv",step.step));
-                let weights=trainer.checkpoint_bytes(DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?;
-                save_dialogue_bundle(&path,artifact,&weights)?;
-                let bytes=library_read(&path,DIALOGUE_BUDGET)?;
+                let weights=trainer.checkpoint_bytes(budget).map_err(|e|io::Error::other(format!("{e:?}")))?;
+                save_scaled_bundle(&path,artifact,&weights,budget)?;
+                let bytes=library_read(&path,budget)?;
                 library_publish(&output.join(format!("step-{:012}.record",step.step)),partial_record(step.step,&bytes,targets,loss_sum).as_bytes())?;
                 if let Some((old,_,_))=partial{library_remove_partial(output,old)?;}
                 partial=Some((step.step,targets,loss_sum));
@@ -1293,9 +1299,9 @@ fn run_library_pretrain(output:&std::path::Path,dataset:&[u8],artifact:&[u8],epo
         }
         let loss=evaluate(&trainer,DatasetSplit::Validation,&validation_stats)?;
         let path=output.join(format!("epoch-{epoch:04}.jrv"));
-        let weights=trainer.checkpoint_bytes(DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?;
-        save_dialogue_bundle(&path,artifact,&weights)?;
-        let bytes=library_read(&path,DIALOGUE_BUDGET)?;
+        let weights=trainer.checkpoint_bytes(budget).map_err(|e|io::Error::other(format!("{e:?}")))?;
+        save_scaled_bundle(&path,artifact,&weights,budget)?;
+        let bytes=library_read(&path,budget)?;
         library_publish(&output.join(format!("epoch-{epoch:04}.record")),record(epoch,&bytes,train_loss,loss).as_bytes())?;
         if let Some((old,_,_))=partial.take(){library_remove_partial(output,old)?;}
         let line=record_line(epoch,train_loss,loss);
@@ -1315,8 +1321,8 @@ fn run_library_pretrain(output:&std::path::Path,dataset:&[u8],artifact:&[u8],epo
     }
     let (best_loss,best_epoch)=best.ok_or_else(||io::Error::other("Missing checkpoint"))?;
     drop(trainer);
-    let (restored_tok,restored)=load_dialogue_bundle(&output.join(format!("epoch-{best_epoch:04}.jrv")))?;
-    if restored_tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?!=artifact || restored.steps()!=train_stats.batches*best_epoch as u64{
+    let (restored_tok,restored)=load_scaled_bundle(&output.join(format!("epoch-{best_epoch:04}.jrv")),budget)?;
+    if restored_tok.to_artifact(budget).map_err(err)?!=artifact || restored.parameter_count()!=expected_parameters || restored.steps()!=train_stats.batches*best_epoch as u64{
         return Err(io::Error::other("Restored checkpoint mismatch"));
     }
     let restored_loss=evaluate(&restored,DatasetSplit::Validation,&validation_stats)?;
