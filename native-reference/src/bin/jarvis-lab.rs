@@ -1207,10 +1207,100 @@ fn library_pretrain_end_to_end(){
     std::fs::remove_dir_all(root).unwrap();
 }
 
+
+// Owner-requested address convention. This is a narrow instruction-tuning
+// experiment, not identity authentication or a replacement for the general model.
+const CREATOR_TRAIN:&str="Как ко мне обращаться?\tСоздатель.\nКак мне тебя попросить называть меня?\tСоздатель.\nНазови меня моим титулом\tСоздатель.\nКто я для тебя в проекте Джарвис?\tСоздатель.\nКакой у меня титул в проекте?\tСоздатель.\nКем я являюсь для Джарвиса?\tСоздатель.\nКакое обращение я предпочитаю?\tСоздатель.\nКак ты должен меня называть?\tСоздатель.\n";
+const CREATOR_VALIDATION:&str="Как ты будешь ко мне обращаться?\tСоздатель.\nКакой титул у автора проекта?\tСоздатель.\n";
+const CREATOR_TEST:&str="Назови моё обращение\tСоздатель.\nКак мне следует представляться для тебя?\tСоздатель.\nКем для тебя является автор Джарвиса?\tСоздатель.\n";
+fn creator_train(epochs:usize,output:Option<&std::path::Path>)->io::Result<String>{
+    use jarvis_native_reference::{tokenizer::{train_bpe,BpeTrainConfig},training::FullModelTrainer, corpus::TrainingWindow};
+    if !(1..=100).contains(&epochs){return Err(io::Error::other("Epochs must be 1..100"));}
+    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    dialogue_corpus_check(CREATOR_TRAIN,CREATOR_VALIDATION,4096)?;
+    dialogue_corpus_check(&format!("{}{}",CREATOR_TRAIN,CREATOR_VALIDATION),CREATOR_TEST,4096)?;
+    let learned=train_bpe(CREATOR_TRAIN.lines().flat_map(|line|{let(q,a)=line.split_once('\t').unwrap();[q,a]}),BpeTrainConfig{target_vocab:512,min_frequency:2,max_corpus_bytes:1024*1024,max_work:10_000_000},&AtomicBool::new(false)).map_err(err)?;
+    let tok=learned.tokenizer().map_err(err)?;
+    let artifact=tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?;
+    let encode=|data:&str|->io::Result<Vec<TrainingWindow>>{
+        data.lines().map(|line|{
+            let (q,a)=line.split_once('\t').ok_or_else(||io::Error::other("Invalid training row"))?;
+            let (inputs,targets)=bpe_instruction(&tok,q,a,128).map_err(err)?;
+            Ok(TrainingWindow{inputs,targets})
+        }).collect()
+    };
+    let train=encode(CREATOR_TRAIN)?;
+    let valid=encode(CREATOR_VALIDATION)?;
+    let evaluate=|t:&FullModelTrainer,data:&[TrainingWindow]|->io::Result<f64>{
+        let mut sum=0.0;let mut n=0usize;
+        for w in data{
+            let m=t.evaluate(&w.inputs,&w.targets,DIALOGUE_BUDGET).map_err(err)?;
+            sum+=m.loss*m.supervised_tokens as f64;n+=m.supervised_tokens;
+        }
+        let loss=sum/n as f64;
+        if !loss.is_finite(){return Err(io::Error::other("Invalid creator loss"));}
+        Ok(loss)
+    };
+    let mut t=dialogue_trainer(tok.vocab_size()).map_err(err)?;
+    let baseline=evaluate(&t,&valid)?;
+    let mut best_loss=baseline;
+    let mut best=None;
+    let mut best_epoch=0;
+    for epoch in 1..=epochs{
+        for w in &train{t.step(&w.inputs,&w.targets,DIALOGUE_BUDGET).map_err(err)?;}
+        let loss=evaluate(&t,&valid)?;
+        if loss<best_loss{
+            best_loss=loss;best_epoch=epoch;
+            best=Some(t.checkpoint_bytes(DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?);
+        }
+    }
+    let bytes=best.ok_or_else(||io::Error::other("No creator validation improvement"))?;
+    drop(t);
+    let restored=FullModelTrainer::from_checkpoint(&bytes,DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    let mut report=format!("creator personalization; parameters={}; updates={}; best_epoch={best_epoch}; validation_before={baseline:.6}; validation_after={best_loss:.6}\n",restored.parameter_count(),restored.steps());
+    let mut hits=0;
+    let mut total=0;
+    for line in CREATOR_TEST.lines(){
+        let (q,a)=line.split_once('\t').unwrap();
+        let generated=dialogue_answer(&tok,&restored,q).unwrap_or_else(|e|format!("ERROR: {e}"));
+        hits+=usize::from(generated.trim()==a);total+=1;
+        report.push_str(&format!("{q} => {generated}\n"));
+    }
+    report.push_str(&format!("creator held-out exact match: {hits}/{total}\n"));
+    println!("{report}");
+    if hits!=total{return Err(io::Error::other("Creator held-out generation gate failed; no bundle published"));}
+    if let Some(path)=output{
+        save_dialogue_bundle(path,&artifact,&bytes)?;
+        let (saved_tok,saved)=load_dialogue_bundle(path)?;
+        if saved.steps()!=restored.steps() || saved_tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?!=artifact{
+            return Err(io::Error::other("Creator checkpoint verification failed"));
+        }
+    }
+    Ok(report)
+}
+// Explicitly selected local chat mode. The title is presentation, not proof of
+// identity, and does not change permissions or the model's raw generated answer.
+fn creator_address(answer:&str)->String{
+    if answer.contains("Создатель"){answer.to_owned()}else{format!("Создатель, {answer}")}
+}
+#[cfg(test)]
+#[test]
+fn creator_training_and_address(){
+    let report=creator_train(20,None).unwrap();
+    assert!(report.contains("creator held-out exact match: 3/3"));
+    assert_eq!(creator_address("Я Джарвис."),"Создатель, Я Джарвис.");
+    assert_eq!(creator_address("Привет, Создатель!"),"Привет, Создатель!");
+}
+
 fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     let bundle=if args.len()==2 && args[0]=="dialogue-serve"{Some(load_dialogue_bundle(std::path::Path::new(&args[1]))?)}else{None};
     if !args.is_empty() && bundle.is_none(){
+        if args.len()==3 && args[0]=="creator-train"{
+            let epochs=args[1].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
+            creator_train(epochs,Some(std::path::Path::new(&args[2])))?;
+            return Ok(());
+        }
         if args.len()==4 && args[0]=="library-pretrain-resume"{
             let interval=args[3].to_string_lossy().parse::<u64>().map_err(io::Error::other)?;
             return library_pretrain_resume_every(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),interval);
@@ -1260,14 +1350,14 @@ fn main()->io::Result<()>{
             let epochs=args[1].to_str().and_then(|s|s.parse::<usize>().ok()).ok_or_else(||io::Error::other("Invalid epochs"))?;
             println!("{}",dialogue_generalization(epochs,Some(std::path::Path::new(&args[2])))?);return Ok(());
         }
-        if args.len()==2 && args[0]=="dialogue-chat"{
+        if args.len()==2 && (args[0]=="dialogue-chat" || args[0]=="creator-chat"){
             let (tok,t)=load_dialogue_bundle(std::path::Path::new(&args[1]))?;
             println!("JARVIS: trained experimental model; steps={}. /exit to quit",t.steps());
             use std::io::BufRead;
             for line in io::stdin().lock().lines(){
                 let q=line?;
                 if q.trim()=="/exit"{break;}
-                match dialogue_answer(&tok,&t,&q){Ok(a)=>println!("JARVIS: {a}"),Err(e)=>println!("FAIL: {e}")}
+                match dialogue_answer(&tok,&t,&q){Ok(a)=>println!("JARVIS: {}",if args[0]=="creator-chat"{creator_address(&a)}else{a}),Err(e)=>println!("FAIL: {e}")}
             }
             return Ok(());
         }
@@ -1306,7 +1396,7 @@ fn main()->io::Result<()>{
             println!("{}",trained_generate(std::path::Path::new(&args[1]),prompt)?);return Ok(());
         }
         if args.len()==3 && args[0]=="train-resume"{println!("{}",resume_training(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?);return Ok(()); }
-        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [library-pretrain DOCS META NEW_DIR EPOCHS | library-pretrain-pause DOCS META NEW_DIR EPOCHS STOP_AFTER | library-pretrain-resume OLD_RUN NEW_DIR [INTERVAL] | library-pretrain-steps DOCS META NEW_DIR EPOCHS INTERVAL STOP_STEP_OR_0 | train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
+        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [creator-train EPOCHS OUTPUT | creator-chat BUNDLE | library-pretrain DOCS META NEW_DIR EPOCHS | library-pretrain-pause DOCS META NEW_DIR EPOCHS STOP_AFTER | library-pretrain-resume OLD_RUN NEW_DIR [INTERVAL] | library-pretrain-steps DOCS META NEW_DIR EPOCHS INTERVAL STOP_STEP_OR_0 | train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
         let report=training_experiment(Some(std::path::Path::new(&args[1]))).map_err(|e|io::Error::other(format!("{e:?}")))?;
         println!("{report}");return Ok(());
     }
