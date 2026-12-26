@@ -121,6 +121,13 @@ impl DecoderLayout {
         r.register("head",&[hidden,vocab],dtype)?;
         Ok(r)
     }
+    /// Experimental scale ladder with fixed vocabulary for controlled comparisons.
+    pub const PILOT_1M:Self=Self{vocab:512,hidden:128,heads:4,layers:4,ff:384};
+    pub const PILOT_10M:Self=Self{vocab:512,hidden:384,heads:6,layers:6,ff:896};
+    /// Persistent FP32 weights and two FP64 AdamW moments only.
+    pub fn adamw_persistent_bytes(self)->Result<u64,RegistryError>{
+        self.registry(DType::F32,u64::MAX)?.elements().checked_mul(20).ok_or(RegistryError::Overflow)
+    }
     /// Candidate billion-scale configuration, not a trained model.
     pub const BILLION:Self=Self{vocab:32000,hidden:2048,heads:16,layers:20,ff:4608};
 }
@@ -131,6 +138,13 @@ mod layout_tests{
         let c=DecoderLayout{vocab:10,hidden:4,heads:2,layers:2,ff:8};
         let r=c.registry(DType::F32,1680).unwrap();
         assert_eq!(r.elements(),420);
+    }
+    #[test]fn scale_ladder(){
+        for (layout,min,max) in [(DecoderLayout::PILOT_1M,900_000,1_100_000),(DecoderLayout::PILOT_10M,9_000_000,11_000_000)]{
+            let r=layout.registry(DType::F32,u64::MAX).unwrap();
+            assert!((min..=max).contains(&r.elements()),"{}",r.elements());
+            assert_eq!(layout.adamw_persistent_bytes().unwrap(),r.elements()*20);
+        }
     }
     #[test]fn billion(){
         let r=DecoderLayout::BILLION.registry(DType::F32,u64::MAX).unwrap();
