@@ -1570,24 +1570,26 @@ fn grammar_train(primer_bundle:&std::path::Path,output:&std::path::Path,phase_ep
     };
     let (grammar_baseline,_,_)=evaluate(&trainer,&valid)?;
     let (primer_baseline,_,_)=evaluate(&trainer,&primer[1])?;
+    println!("Grammar baseline={grammar_baseline:.6} primer baseline={primer_baseline:.6}");
     let (mut best_loss,mut best_epoch,mut best)=(grammar_baseline,0usize,None);
     let mut epoch=0usize;
     for stage in 1..=6{
         for _ in 0..phase_epochs{
             epoch+=1;
-            // Replay original primer to discourage catastrophic forgetting.
-            for &(_,doc) in &primer[0]{
+            // Mix replay and new material before forming token-weighted batches.
+            let mut rows:Vec<&str>=primer[0].iter().map(|r|r.1).chain(train.iter().filter(|r|r.0<=stage).map(|r|r.1)).collect();
+            let mut rng=42u64.wrapping_add(epoch as u64);
+            for i in (1..rows.len()).rev(){rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;rows.swap(i,(rng%(i as u64+1)) as usize);}
+            let mut batch=Vec::new();
+            let schedule=jarvis_native_reference::training::LearningRateSchedule{peak:0.0002,minimum:0.0002,warmup_steps:0,total_steps:1};
+            for doc in rows{
                 pretrain_windows(&tok,doc,|ids,targets|{
-                    trainer.step(ids,targets,DIALOGUE_BUDGET).map_err(err)?;Ok(())
+                    batch.push(jarvis_native_reference::corpus::TrainingWindow{inputs:ids.to_vec(),targets:targets.to_vec()});
+                    if batch.len()==4{trainer.step_batch_scheduled(&batch,schedule,DIALOGUE_BUDGET).map_err(err)?;batch.clear();}
+                    Ok(())
                 })?;
             }
-            for &(level,doc) in &train{
-                if level<=stage{
-                    pretrain_windows(&tok,doc,|ids,targets|{
-                        trainer.step(ids,targets,DIALOGUE_BUDGET).map_err(err)?;Ok(())
-                    })?;
-                }
-            }
+            if !batch.is_empty(){trainer.step_batch_scheduled(&batch,schedule,DIALOGUE_BUDGET).map_err(err)?;}
             let (g,_,_)=evaluate(&trainer,&valid)?;
             let (p,_,_)=evaluate(&trainer,&primer[1])?;
             println!("grammar stage={stage} epoch={epoch} updates={} grammar_val={g:.6} primer_val={p:.6}",trainer.steps());
