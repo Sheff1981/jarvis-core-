@@ -1,0 +1,31 @@
+name: Native original Russian pretraining pilot
+on:
+  push:
+    branches: [feature/native-model-init]
+    paths:
+      - native-reference/src/**
+      - native-reference/corpora/pilot-original-ru-v1.tsv
+      - .github/workflows/native-original-pretraining.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  original-russian-pretraining:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Train on original Russian educational prose and evaluate held-out splits
+        working-directory: native-reference
+        env:
+          JARVIS_PILOT_EXPORT: ${{ runner.temp }}/jarvis-original-pilot
+        run: cargo test --release --bin jarvis-lab original_ru_pilot_end_to_end -- --nocapture
+      - name: Attach immutable source corpus
+        run: cp native-reference/corpora/pilot-original-ru-v1.tsv "${{ runner.temp }}/jarvis-original-pilot/source-corpus.tsv"
+      - name: Publish trained pilot model with evaluation record
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-original-russian-pilot
+          path: ${{ runner.temp }}/jarvis-original-pilot/
+          if-no-files-found: error
+          retention-days: 7
