@@ -778,6 +778,12 @@ mod acquisition_manifest_tests{
         let root=std::env::temp_dir().join(format!("jarvis-original-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let path=store_acquisition_original(&root,&m,raw.as_bytes()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(),raw.as_bytes());
+        let metadata=store_acquisition_metadata(&root,&m,raw.as_bytes()).unwrap();
+        assert_eq!(std::fs::read_to_string(&metadata).unwrap(),m.to_tsv().unwrap());
+        assert_eq!(store_acquisition_metadata(&root,&m,raw.as_bytes()).unwrap(),metadata);
+        assert!(store_acquisition_metadata(&root,&m,b"wrong").is_err());
+        std::fs::write(&metadata,b"corrupt").unwrap();
+        assert!(store_acquisition_metadata(&root,&m,raw.as_bytes()).is_err());
         assert_eq!(store_acquisition_original(&root,&m,raw.as_bytes()).unwrap(),path);
         assert!(store_acquisition_original(&root,&m,b"wrong").is_err());
         std::fs::write(&path,b"corrupt").unwrap();
@@ -806,6 +812,46 @@ pub fn store_acquisition_original(root:&std::path::Path,manifest:&AcquisitionMan
             let mut existing=Vec::new();
             std::fs::File::open(&path)?.take(bytes.len() as u64+1).read_to_end(&mut existing)?;
             if existing!=bytes{return Err(io::Error::other("Stored original integrity mismatch"));}
+        }
+        Err(e)=>return Err(e),
+    }
+    Ok(path)
+}
+
+impl AcquisitionManifest {
+    /// Versioned metadata record; original and metadata identities are separate.
+    pub fn to_tsv(&self)->io::Result<String>{
+        let p=&self.source;
+        for field in [&p.source,&p.author,&p.license,&p.language,&p.discipline,&self.document_url]{
+            if field.trim().is_empty() || field.len()>4096 || field.chars().any(char::is_control){
+                return Err(io::Error::other("Invalid acquisition metadata"));
+            }
+        }
+        let hash=self.original_sha256.iter().map(|b|format!("{b:02x}")).collect::<String>();
+        Ok(format!("JRVACQ1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",self.original_bytes,hash,self.retrieved_unix_seconds,p.source,p.author,p.license,p.language,p.discipline,self.document_url))
+    }
+}
+/// Persist a provenance record after verifying its original. Distinct sources
+/// for identical original bytes retain distinct metadata records.
+pub fn store_acquisition_metadata(root:&std::path::Path,manifest:&AcquisitionManifest,original:&[u8])->io::Result<std::path::PathBuf>{
+    use std::io::Write;
+    if !manifest.verify_original(original){return Err(io::Error::other("Original integrity mismatch"));}
+    let record=manifest.to_tsv()?;
+    let hash=crate::training::checkpoint::sha256(record.as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>();
+    std::fs::create_dir_all(root)?;
+    if !std::fs::symlink_metadata(root)?.is_dir(){return Err(io::Error::other("Invalid acquisition metadata directory"));}
+    let path=root.join(format!("{hash}.acq.tsv"));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path){
+        Ok(mut file)=>{
+            let result=file.write_all(record.as_bytes()).and_then(|_|file.sync_all());
+            drop(file);
+            if let Err(e)=result{let _=std::fs::remove_file(&path);return Err(e);}
+        }
+        Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{
+            if !std::fs::symlink_metadata(&path)?.is_file(){return Err(io::Error::other("Invalid acquisition metadata file"));}
+            let mut existing=Vec::new();
+            std::fs::File::open(&path)?.take(record.len() as u64+1).read_to_end(&mut existing)?;
+            if existing!=record.as_bytes(){return Err(io::Error::other("Acquisition metadata integrity mismatch"));}
         }
         Err(e)=>return Err(e),
     }
