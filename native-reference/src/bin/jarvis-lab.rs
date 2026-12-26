@@ -380,6 +380,27 @@ mod dialogue_bpe_regression {
         println!("JARVIS_10M parameters={} loss_before={} loss_after={}",trainer.parameter_count(),before.loss,after.loss);
     }
     #[test]
+    fn scaled_trainer_russian_batch(){
+        use jarvis_native_reference::{corpus::TrainingWindow,tokenizer::{BOS,EOS}};
+        let tok=ByteBpe::new(&[]).unwrap();
+        let layout=DecoderLayout{vocab:tok.vocab_size() as u64,..DecoderLayout::PILOT_10M};
+        let mut trainer=scaled_trainer(layout,256*1024*1024).unwrap();
+        let mut batch=Vec::new();
+        for prose in ["Земля вращается.","Робот движется."]{
+            let mut ids=vec![BOS];
+            ids.extend(tok.encode(prose,64).unwrap());
+            ids.push(EOS);
+            batch.push(TrainingWindow{inputs:ids[..ids.len()-1].to_vec(),targets:ids[1..].iter().copied().map(Some).collect()});
+        }
+        let budget=768*1024*1024;
+        let before=trainer.evaluate(&batch[0].inputs,&batch[0].targets,budget).unwrap();
+        trainer.step_batch(&batch,budget).unwrap();
+        let after=trainer.evaluate(&batch[0].inputs,&batch[0].targets,budget).unwrap();
+        assert_eq!(trainer.steps(),1);
+        assert!(after.loss.is_finite() && after.loss<before.loss);
+        println!("JARVIS_10M_RUSSIAN parameters={} loss_before={} loss_after={}",trainer.parameter_count(),before.loss,after.loss);
+    }
+    #[test]
     fn terminal_eos_is_not_text(){
         use jarvis_native_reference::tokenizer::{EOS,USER};
         let tok=ByteBpe::new(&[]).unwrap();
