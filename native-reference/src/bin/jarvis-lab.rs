@@ -1426,11 +1426,12 @@ fn creator_integrate(input:&std::path::Path,output:&std::path::Path,epochs:usize
     // counter retained. Schedule is indexed by global, not local steps.
     let schedule=LearningRateSchedule{peak:0.0003,minimum:0.0003,warmup_steps:0,total_steps:1};
     let mut best_loss=new_valid_base;
+    let mut best_score=f64::INFINITY;
     let mut best=None;
     let mut chosen_epoch=0;
     let mut rng=initial_step.wrapping_add(42).max(1);
     for epoch in 1..=epochs{
-        let mut rows:Vec<&TrainingWindow>=old_rows.iter().chain(new_rows.iter()).chain(new_rows.iter()).collect();
+        let mut rows:Vec<&TrainingWindow>=old_rows.iter().chain(old_rows.iter()).chain(new_rows.iter()).collect();
         for i in (1..rows.len()).rev(){
             rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;
             rows.swap(i,(rng%(i as u64+1)) as usize);
@@ -1441,12 +1442,15 @@ fn creator_integrate(input:&std::path::Path,output:&std::path::Path,epochs:usize
         let general=loss(&t,&old_valid)?;
         let replay=loss(&t,&old_rows)?;
         let creator=loss(&t,&new_valid)?;
+        // Rank only on validation: balance creator learning against general-language retention.
+        let score=creator+(general-old_valid_base).max(0.0)*4.0;
         let mut candidate=false;
-        if general<=old_valid_base+TOLERANCE && replay<=old_train_base+TOLERANCE && creator<best_loss{
+        if general<=old_valid_base+TOLERANCE && replay<=old_train_base+TOLERANCE && creator<new_valid_base && score<best_score{
             let v=answers(&t,valid);
             let c=answers(&t,CREATOR_VALIDATION);
             if retained(&old_valid_answers,&v) && hits(&c)==c.len(){
                 best_loss=creator;
+                best_score=score;
                 chosen_epoch=epoch;
                 best=Some(t.checkpoint_bytes(DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?);
                 candidate=true;
