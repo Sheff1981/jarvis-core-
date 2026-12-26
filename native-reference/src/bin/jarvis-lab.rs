@@ -1296,6 +1296,65 @@ fn library_pretrain_end_to_end(){
 }
 
 
+// Small, independently authored Russian prose pilot. This remains an experimental
+// language-model run; it does not demonstrate factual question answering.
+#[cfg(test)]
+#[test]
+fn original_ru_pilot_end_to_end(){
+    use jarvis_native_reference::corpus::{
+        Admission,DiskCorpus,Provenance,DatasetSplit,dataset_split,import_text,audit_library,
+    };
+    let root=std::env::temp_dir().join(format!(
+        "jarvis-original-pilot-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let docs=root.join("docs");
+    let meta=root.join("meta");
+    let output=root.join("trained");
+    let mut corpus=DiskCorpus::open(&docs,65536,10000).unwrap();
+    let mut splits=[0usize;3];
+    let mut ids=std::collections::BTreeSet::new();
+    for line in include_str!("../../corpora/pilot-original-ru-v1.tsv").lines(){
+        let (id,prose)=line.split_once('\t').expect("TSV: id and prose");
+        assert!(id.len()>2 && id.is_ascii() && id.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-'));
+        assert!(ids.insert(id),"Duplicate original corpus ID");
+        assert!(prose.chars().filter(|c|c.is_alphabetic()).count()>=40);
+        let kind=dataset_split(prose,42,90,5).unwrap();
+        splits[match kind{DatasetSplit::Train=>0,DatasetSplit::Validation=>1,DatasetSplit::Test=>2}]+=1;
+        let provenance=Provenance{
+            source:format!("local:jarvis-original-ru-v1:{id}"),
+            author:"JARVIS project original".into(),
+            license:"PROJECT-ORIGINAL".into(),
+            language:"ru".into(),
+            discipline:id.split('-').next().unwrap().into(),
+        };
+        assert!(matches!(import_text(&mut corpus,&meta,prose.as_bytes(),provenance).unwrap(),Admission::Accepted(_)));
+    }
+    assert_eq!(ids.len(),42);
+    assert!(splits[0]>=25 && splits[1]>=2 && splits[2]>=2,"Insufficient independent evaluation data: {splits:?}");
+    assert_eq!(audit_library(&corpus,&meta).unwrap(),42);
+    drop(corpus);
+    library_pretrain(&docs,&meta,&output,2).unwrap();
+    assert!(output.join("COMPLETE").is_file());
+    let report=std::fs::read_to_string(output.join("report.txt")).unwrap();
+    assert!(report.contains("best_validation_loss=") && report.contains("test_loss="));
+    assert!(load_dialogue_bundle(&output.join("epoch-0002.jrv")).is_ok());
+    println!("ORIGINAL_RU_PILOT docs={} train={} valid={} test={}\\n{}",ids.len(),splits[0],splits[1],splits[2],report);
+    if let Some(destination)=std::env::var_os("JARVIS_PILOT_EXPORT"){
+        let destination=std::path::PathBuf::from(destination);
+        std::fs::create_dir(&destination).unwrap();
+        for entry in std::fs::read_dir(&output).unwrap(){
+            let entry=entry.unwrap();
+            if entry.file_type().unwrap().is_file(){
+                std::fs::copy(entry.path(),destination.join(entry.file_name())).unwrap();
+            }
+        }
+        std::fs::copy(root.join("docs").join("00000000000000000000.txt"),destination.join("source-check-first.txt")).unwrap();
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 // Owner-requested address convention. This is a narrow instruction-tuning
 // experiment, not identity authentication or a replacement for the general model.
 const CREATOR_TRAIN:&str="Как ко мне обращаться?\tСоздатель.\nКак мне тебя попросить называть меня?\tСоздатель.\nНазови меня моим титулом\tСоздатель.\nКто я для тебя в проекте Джарвис?\tСоздатель.\nКакой у меня титул в проекте?\tСоздатель.\nКем я являюсь для Джарвиса?\tСоздатель.\nКакое обращение я предпочитаю?\tСоздатель.\nКак ты должен меня называть?\tСоздатель.\n";
