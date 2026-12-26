@@ -649,6 +649,19 @@ impl SourceRegistry {
     }
     pub fn allows(&self,source:&str)->bool{self.approved.contains(source)}
 }
+/// Reviewed external imports use exact registered provenance URLs.
+pub fn import_reviewed_batch(
+    corpus:&mut DiskCorpus,metadata_root:&std::path::Path,
+    entries:impl IntoIterator<Item=(std::path::PathBuf,Provenance)>,
+    max_entries:usize,registry:&SourceRegistry,
+    mut quality:impl FnMut(&str)->io::Result<()>,
+    report:impl FnMut(&std::path::Path,&str)->io::Result<()>
+)->io::Result<ImportStats>{
+    import_batch_checked(corpus,metadata_root,entries,max_entries,|p,text|{
+        if !registry.allows(&p.source){return Err(io::Error::other("Source not approved"));}
+        quality(text)
+    },report)
+}
 #[cfg(test)]
 mod registry_tests{
     use super::*;
