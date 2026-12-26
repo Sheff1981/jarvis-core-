@@ -348,6 +348,32 @@ mod audit_tests{
     }
 }
 
+/// Lexical near-duplicate score using unique consecutive three-word shingles.
+ /// This is a bounded reference comparison, not semantic similarity.
+pub fn near_duplicate_score(a:&str,b:&str,max_words:usize)->io::Result<f64>{
+    fn shingles(text:&str,limit:usize)->io::Result<BTreeSet<[String;3]>>{
+        let words:Vec<String>=text.split_whitespace().take(limit.saturating_add(1)).map(str::to_lowercase).collect();
+        if words.len()>limit{return Err(io::Error::other("Shingle word budget exceeded"));}
+        Ok(words.windows(3).map(|w|[w[0].clone(),w[1].clone(),w[2].clone()]).collect())
+    }
+    let a=shingles(a,max_words)?;
+    let b=shingles(b,max_words)?;
+    let union=a.union(&b).count();
+    if union==0{return Ok(0.0);}
+    Ok(a.intersection(&b).count() as f64/union as f64)
+}
+#[cfg(test)]
+mod near_duplicate_tests{
+    use super::*;
+    #[test] fn lexical_overlap_oracle(){
+        assert_eq!(near_duplicate_score("а б в г д","А Б В Г Д",10).unwrap(),1.0);
+        assert_eq!(near_duplicate_score("а б в г д","а б в г е",10).unwrap(),0.5);
+        assert_eq!(near_duplicate_score("а б в","г д е",10).unwrap(),0.0);
+        assert_eq!(near_duplicate_score("а б","а б",10).unwrap(),0.0);
+        assert!(near_duplicate_score("а б в","а б в",2).is_err());
+    }
+}
+
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum DatasetSplit { Train, Validation, Test }
 /// Stable content-based assignment; percentages are expected proportions, not quotas.
