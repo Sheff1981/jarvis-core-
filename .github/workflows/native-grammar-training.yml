@@ -1,0 +1,36 @@
+name: Native Russian grammar continuation
+on:
+  pull_request:
+    paths:
+      - 'native-reference/src/bin/jarvis-lab.rs'
+      - 'native-reference/corpora/grammar-ru-v1/**'
+      - 'native-reference/corpora/primer-ru-v1/**'
+      - '.github/workflows/native-grammar-training.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  grammar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - name: Validate curriculum without training
+        run: cargo +stable test --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab grammar_corpus_is_complete_and_disjoint
+      - name: Pretrain primer then continue with grammar
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p grammar-output
+          cargo +stable run --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- primer-train 2 "$PWD/grammar-output/primer.jrv" | tee grammar-output/primer-report.txt
+          cargo +stable run --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- grammar-train "$PWD/grammar-output/primer.jrv" "$PWD/grammar-output/grammar.jrv" 2 | tee grammar-output/grammar-report.txt
+          sha256sum grammar-output/*.jrv > grammar-output/SHA256.txt
+          cp native-reference/corpora/grammar-ru-v1/grammar.tsv grammar-output/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jarvis-grammar-experimental
+          path: grammar-output/
+          if-no-files-found: warn
+          retention-days: 14

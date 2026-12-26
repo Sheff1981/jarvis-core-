@@ -1520,10 +1520,127 @@ fn primer_splits_are_complete_and_disjoint(){
     assert!(primer_splits(&format!("{PRIMER}\ntest\t1\t{}",rows[0][0].1)).is_err());
 }
 
+
+const GRAMMAR:&str=include_str!("../../corpora/grammar-ru-v1/grammar.tsv");
+type GrammarRows<'a>=Vec<(usize,&'a str)>;
+fn grammar_splits(data:&str)->io::Result<[GrammarRows<'_>;3]>{
+    let mut result:[GrammarRows<'_>;3]=std::array::from_fn(|_|Vec::new());
+    let mut seen=std::collections::BTreeSet::new();
+    let mut stages=[[0usize;6];3];
+    for line in data.lines().filter(|s|!s.trim().is_empty() && !s.starts_with('#')){
+        let mut parts=line.splitn(3,'\t');
+        let split=match parts.next(){Some("train")=>0,Some("validation")=>1,Some("test")=>2,_=>return Err(io::Error::other("Grammar split"))};
+        let stage=parts.next().ok_or_else(||io::Error::other("Grammar stage"))?.parse::<usize>().map_err(io::Error::other)?;
+        let text=parts.next().ok_or_else(||io::Error::other("Grammar text"))?;
+        if !(1..=6).contains(&stage) || text.trim().is_empty() || text.chars().any(char::is_control) || text.len()>4096 {
+            return Err(io::Error::other("Invalid grammar document"));
+        }
+        let key=text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        if !seen.insert(key){return Err(io::Error::other("Duplicate grammar text across splits"));}
+        stages[split][stage-1]+=1;
+        result[split].push((stage,text));
+    }
+    if stages.iter().flatten().any(|&n|n==0){return Err(io::Error::other("Missing grammar stage in split"));}
+    for rows in &mut result{rows.sort_by_key(|r|r.0);}
+    Ok(result)
+}
+fn grammar_train(primer_bundle:&std::path::Path,output:&std::path::Path,phase_epochs:usize)->io::Result<()>{
+    use jarvis_native_reference::training::FullModelTrainer;
+    if !(1..=10).contains(&phase_epochs) || output.exists(){return Err(io::Error::other("Grammar epochs or output path invalid"));}
+    let (tok,mut trainer)=load_dialogue_bundle(primer_bundle)?;
+    let [train,valid,test]=grammar_splits(GRAMMAR)?;
+    let primer=primer_splits(PRIMER)?;
+    let old_steps=trainer.steps();
+    if old_steps==0{return Err(io::Error::other("Grammar requires trained primer weights"));}
+    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    let evaluate=|t:&FullModelTrainer,rows:&[(usize,&str)]|->io::Result<(f64,f64,u64)>{
+        let (mut loss,mut accuracy,mut tokens)=(0.0,0.0,0u64);
+        for &(_,doc) in rows{
+            tokens+=pretrain_windows(&tok,doc,|ids,targets|{
+                let m=t.evaluate(ids,targets,DIALOGUE_BUDGET).map_err(err)?;
+                loss+=m.loss*m.supervised_tokens as f64;
+                accuracy+=m.accuracy*m.supervised_tokens as f64;
+                Ok(())
+            })?;
+        }
+        if tokens==0{return Err(io::Error::other("Empty grammar evaluation"));}
+        let (l,a)=(loss/tokens as f64,accuracy/tokens as f64);
+        if !l.is_finite() || !a.is_finite(){return Err(io::Error::other("Non-finite grammar metrics"));}
+        Ok((l,a,tokens))
+    };
+    let (grammar_baseline,_,_)=evaluate(&trainer,&valid)?;
+    let (primer_baseline,_,_)=evaluate(&trainer,&primer[1])?;
+    let (mut best_loss,mut best_epoch,mut best)=(grammar_baseline,0usize,None);
+    let mut epoch=0usize;
+    for stage in 1..=6{
+        for _ in 0..phase_epochs{
+            epoch+=1;
+            // Replay original primer to discourage catastrophic forgetting.
+            for &(_,doc) in &primer[0]{
+                pretrain_windows(&tok,doc,|ids,targets|{
+                    trainer.step(ids,targets,DIALOGUE_BUDGET).map_err(err)?;Ok(())
+                })?;
+            }
+            for &(level,doc) in &train{
+                if level<=stage{
+                    pretrain_windows(&tok,doc,|ids,targets|{
+                        trainer.step(ids,targets,DIALOGUE_BUDGET).map_err(err)?;Ok(())
+                    })?;
+                }
+            }
+            let (g,_,_)=evaluate(&trainer,&valid)?;
+            let (p,_,_)=evaluate(&trainer,&primer[1])?;
+            println!("grammar stage={stage} epoch={epoch} updates={} grammar_val={g:.6} primer_val={p:.6}",trainer.steps());
+            // Only choose checkpoints after all grammar stages have appeared.
+            if stage==6 && g<best_loss && p<=primer_baseline+0.25{
+                best_loss=g;best_epoch=epoch;
+                best=Some(trainer.checkpoint_bytes(DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?);
+            }
+        }
+    }
+    let bytes=best.ok_or_else(||io::Error::other("No grammar improvement without primer regression; original retained"))?;
+    drop(trainer);
+    let model=FullModelTrainer::from_checkpoint(&bytes,DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    if model.steps()<=old_steps || evaluate(&model,&valid)?.0.to_bits()!=best_loss.to_bits(){
+        return Err(io::Error::other("Grammar checkpoint restore mismatch"));
+    }
+    let (grammar_test_before,_,_)={
+        let (_,original)=load_dialogue_bundle(primer_bundle)?;
+        evaluate(&original,&test)?
+    };
+    let (grammar_test_after,grammar_accuracy,grammar_tokens)=evaluate(&model,&test)?;
+    let (primer_test_before,_,_)={
+        let (_,original)=load_dialogue_bundle(primer_bundle)?;
+        evaluate(&original,&primer[2])?
+    };
+    let (primer_test_after,_,_)=evaluate(&model,&primer[2])?;
+    println!("Grammar held-out: tokens={grammar_tokens} loss={grammar_test_before:.6} -> {grammar_test_after:.6}; accuracy={grammar_accuracy:.6}");
+    println!("Primer held-out: loss={primer_test_before:.6} -> {primer_test_after:.6}");
+    if grammar_test_after>=grammar_test_before || primer_test_after>primer_test_before+0.25{
+        return Err(io::Error::other("Held-out grammar / primer quality gate failed; original retained"));
+    }
+    let artifact=tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?;
+    save_dialogue_bundle(output,&artifact,&bytes)?;
+    println!("PASS: grammar bundle published; selected_epoch={best_epoch} steps={}",model.steps());
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn grammar_corpus_is_complete_and_disjoint(){
+    let result=grammar_splits(GRAMMAR).unwrap();
+    assert_eq!(result.iter().map(Vec::len).collect::<Vec<_>>(),vec![36,6,6]);
+    assert!(grammar_splits(&format!("{GRAMMAR}\nvalidation\t1\t{}",result[0][0].1)).is_err());
+    assert!(grammar_splits("train\t1\t").is_err());
+}
+
 fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     let bundle=if args.len()==2 && args[0]=="dialogue-serve"{Some(load_dialogue_bundle(std::path::Path::new(&args[1]))?)}else{None};
     if !args.is_empty() && bundle.is_none(){
+        if args.len()==4 && args[0]=="grammar-train"{
+            let epochs=args[3].to_str().ok_or_else(||io::Error::other("Invalid epochs"))?.parse::<usize>().map_err(io::Error::other)?;
+            return grammar_train(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),epochs);
+        }
         if args.len()==3 && args[0]=="primer-train"{
             let epochs=args[1].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
             return primer_train(epochs,std::path::Path::new(&args[2]));
@@ -1633,7 +1750,7 @@ fn main()->io::Result<()>{
             println!("{}",trained_generate(std::path::Path::new(&args[1]),prompt)?);return Ok(());
         }
         if args.len()==3 && args[0]=="train-resume"{println!("{}",resume_training(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?);return Ok(()); }
-        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [primer-train EPOCHS_PER_STAGE OUTPUT | creator-integrate INPUT OUTPUT EPOCHS | creator-train EPOCHS OUTPUT | creator-chat BUNDLE | library-pretrain DOCS META NEW_DIR EPOCHS | library-pretrain-pause DOCS META NEW_DIR EPOCHS STOP_AFTER | library-pretrain-resume OLD_RUN NEW_DIR [INTERVAL] | library-pretrain-steps DOCS META NEW_DIR EPOCHS INTERVAL STOP_STEP_OR_0 | train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
+        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [grammar-train PRIMER_BUNDLE OUTPUT EPOCHS | primer-train EPOCHS_PER_STAGE OUTPUT | creator-integrate INPUT OUTPUT EPOCHS | creator-train EPOCHS OUTPUT | creator-chat BUNDLE | library-pretrain DOCS META NEW_DIR EPOCHS | library-pretrain-pause DOCS META NEW_DIR EPOCHS STOP_AFTER | library-pretrain-resume OLD_RUN NEW_DIR [INTERVAL] | library-pretrain-steps DOCS META NEW_DIR EPOCHS INTERVAL STOP_STEP_OR_0 | train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
         let report=training_experiment(Some(std::path::Path::new(&args[1]))).map_err(|e|io::Error::other(format!("{e:?}")))?;
         println!("{report}");return Ok(());
     }
