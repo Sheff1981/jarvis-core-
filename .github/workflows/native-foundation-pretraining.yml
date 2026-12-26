@@ -1,0 +1,43 @@
+name: Native foundation pretraining
+on:
+  push:
+    branches: [feature/native-model-init]
+    paths: ['.github/workflows/native-foundation-pretraining.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: foundation-pretraining-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  pretrain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test
+        run: |
+          mkdir -p foundation-output
+          git rev-parse HEAD > foundation-output/source-commit.txt
+          rustc --version > foundation-output/rust-version.txt
+          cargo generate-lockfile --offline --manifest-path native-reference/Cargo.toml
+          cp native-reference/Cargo.lock foundation-output/Cargo.lock
+          cargo test --offline --locked --manifest-path native-reference/Cargo.toml --bin jarvis-lab foundation_tests
+          cargo build --release --offline --locked --manifest-path native-reference/Cargo.toml --bin jarvis-lab
+      - name: Pretrain causal language model
+        shell: bash
+        run: |
+          set -o pipefail
+          native-reference/target/release/jarvis-lab foundation-pretrain native-reference/corpora/foundation-ru-v1 foundation-output/checkpoints 5 2>&1 | tee foundation-output/pretraining.log
+          test -s foundation-output/checkpoints/pretrain-0005.jrv
+          (cd foundation-output && sha256sum checkpoints/*.jrv > SHA256SUMS)
+      - name: Publish experiment
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-foundation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: foundation-output/
+          retention-days: 7
+          if-no-files-found: warn

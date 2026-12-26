@@ -1,0 +1,29 @@
+name: Native Creator training
+on:
+  pull_request:
+    paths:
+      - 'native-reference/**'
+      - '.github/workflows/native-creator-training.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  creator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - name: Train and verify held-out Creator answers
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p creator-output
+          cargo +stable run --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- creator-train 20 "$PWD/creator-output/creator.jrv" | tee creator-output/report.txt
+          sha256sum creator-output/creator.jrv > creator-output/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-creator-experimental
+          path: creator-output/
+          if-no-files-found: error
+          retention-days: 14

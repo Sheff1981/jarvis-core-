@@ -1,11 +1,20 @@
 #![forbid(unsafe_code)]
 pub mod tensor;
+pub mod parameters;
+pub mod initializer;
+pub mod memory_planner;
+pub mod sharded_storage;
+pub mod checkpoint;
+pub mod inference;
 pub mod storage;
 pub mod backend;
 pub mod transformer;
 pub mod language;
 pub mod tokenizer;
+pub mod corpus;
+pub mod reading;
 pub mod generation;
+pub mod memory;
 pub mod training;
 pub mod backward;
 const LIMIT: usize = 1 << 20;

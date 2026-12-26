@@ -1,0 +1,48 @@
+name: Native library acquisition pilot
+on:
+  push:
+    branches: [feature/native-model-init]
+    paths:
+      - tools/acquire_wikisource_pilot.py
+      - tools/discover_wikisource_pilot.py
+      - .github/workflows/native-library-pilot.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  acquire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Acquire one candidate
+        run: |
+          mkdir -p pilot
+          python3 tools/acquire_wikisource_pilot.py 'Как рубашка в поле выросла (Ушинский)' pilot/text.txt > pilot/metadata.json
+          cat pilot/metadata.json
+      - name: Acquire additional independent candidates
+        run: |
+          python3 - <<'PY'
+          import subprocess, time, pathlib
+          titles = ["Дети в роще (Ушинский)", "Четыре желания (Ушинский)", "Ветер и солнце (Ушинский)", "Слепая лошадь (Ушинский)", "Лиса Патрикеевна (Ушинский)", "Пчёлы и мухи (Ушинский)", "Спор деревьев (Ушинский)", "Зима (Ушинский)", "Весна (Ушинский)", "Косточка (Толстой)", "Филипок (Толстой)", "Акула (Толстой)", "Прыжок (Толстой)", "Лев и собачка (Толстой)", "Ворона и Лисица (Крылов)", "Стрекоза и Муравей (Крылов)", "Лебедь, Щука и Рак (Крылов)", "Квартет (Крылов)", "Слон и Моська (Крылов)"]
+          for i,title in enumerate(titles):
+              with pathlib.Path(f"pilot/candidate-{i}.json").open("w") as meta:
+                  result=subprocess.run(["python3","tools/acquire_wikisource_pilot.py",title,f"pilot/candidate-{i}.txt"],stdout=meta)
+              print(f"candidate {i}: exit={result.returncode}",flush=True)
+              if result.returncode != 0:
+                  time.sleep(30)
+              time.sleep(10)
+          PY
+      - name: Discover canonical titles
+        run: |
+          for query in 'Филипок Толстой' 'Косточка Толстой' 'Акула Толстой' 'Крылов Квартет' 'Крылов Слон и Моська' 'Ушинский Спор деревьев'; do
+            echo "$query"
+            python3 tools/discover_wikisource_pilot.py "$query" | tee -a pilot/discovery.jsonl
+            sleep 10
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wikisource-pilot
+          path: pilot/
+          retention-days: 7

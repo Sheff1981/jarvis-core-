@@ -1,0 +1,2 @@
+# Causal RU v1
+48 train and 12 held-out examples. Six templates: chain, cause, effect, correlation, removal of sole cause, independent sufficient alternative cause. Treat all stated models as idealized deterministic premises with no persistence or hidden causes. Held-out entities differ but templates are shared. This is a limited neural benchmark, not a causal discovery algorithm or a real-world physics model. Run causal-validate CHECKPOINT. No answer injection.

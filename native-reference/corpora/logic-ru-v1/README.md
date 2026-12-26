@@ -1,0 +1,2 @@
+# Logic RU v1
+48 training and 12 held-out examples; balanced yes/no/unknown labels. Six templates cover transitivity, insufficient evidence, exclusion, affirming the consequent, modus ponens and modus tollens. Interpret conditionals as strict material implications. Held-out symbols differ, but templates are shared: this measures limited substitution generalization, not novel proof structures. Run logic-validate CHECKPOINT; exact match with EOS is required. No symbolic answers are injected during inference.

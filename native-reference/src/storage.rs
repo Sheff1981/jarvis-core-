@@ -27,6 +27,7 @@ impl Tensor {
         Ok(Self{shape,storage})
     }
     pub fn shape(&self)->&Shape { &self.shape }
+    pub(crate) fn f32_mut(&mut self)->Option<&mut [f32]> { match &mut self.storage { Storage::F32(v)=>Some(v),_=>None } }
     pub fn storage(&self)->&Storage { &self.storage }
     pub fn dtype(&self)->DType { match &self.storage { Storage::F32(_)=>DType::F32,Storage::F16Bits(_)=>DType::F16,Storage::I8(_)=>DType::I8 } }
     pub fn from_f32(shape:Shape,data:Vec<f32>,budget:usize)->Result<Self,Error> {

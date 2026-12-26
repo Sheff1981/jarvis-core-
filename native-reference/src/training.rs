@@ -142,11 +142,7 @@ impl AdamW{
         second.try_reserve_exact(w.len()).map_err(|_|Error::Budget)?;
         out.try_reserve_exact(w.len()).map_err(|_|Error::Budget)?;
         for i in 0..w.len(){
-            let grad=g[i] as f64*scale;
-            let m=c.beta1*self.first[i]+(1.0-c.beta1)*grad;
-            let v=c.beta2*self.second[i]+(1.0-c.beta2)*grad*grad;
-            let next=w[i] as f64-c.learning_rate*(m/bc1/((v/bc2).sqrt()+c.epsilon)+c.weight_decay*w[i] as f64);
-            let next=next as f32;
+            let (m,v,next)=adamw_candidate(c,bc1,bc2,self.first[i],self.second[i],w[i],g[i],scale);
             if !m.is_finite() || !v.is_finite() || !next.is_finite(){return Err(Error::NonFinite);}
             first.push(m);second.push(v);out.push(next);
         }
@@ -155,6 +151,14 @@ impl AdamW{
     }
 }
 
+// Shared arithmetic for allocating reference and two-pass in-place transaction.
+fn adamw_candidate(c:AdamWConfig,bc1:f64,bc2:f64,first:f64,second:f64,w:f32,g:f32,scale:f64)->(f64,f64,f32){
+    let grad=g as f64*scale;
+    let m=c.beta1*first+(1.0-c.beta1)*grad;
+    let v=c.beta2*second+(1.0-c.beta2)*grad*grad;
+    let next=w as f64-c.learning_rate*(m/bc1/((v/bc2).sqrt()+c.epsilon)+c.weight_decay*w as f64);
+    (m,v,next as f32)
+}
 /// Full model owns FP32 parameters and FP64 AdamW moments.
 /// Parameter order: embedding; for each block attention_norm, q, k, v, o,
 /// ffn_norm, gate, up, down; then final_norm and independent output head.
@@ -232,7 +236,7 @@ impl FullModelTrainer{
     /// each fit. The latter requires 24 bytes per parameter.
     /// Any failure preserves every weight, moment and step counter.
     pub fn step(&mut self,ids:&[usize],targets:&[Option<usize>],budget:usize)->Result<FullStep,Error>{
-        if self.elements.checked_mul(24).ok_or(Error::Budget)?>budget{return Err(Error::Budget);}
+        if self.elements.checked_mul(4).ok_or(Error::Budget)?>budget{return Err(Error::Budget);}
         let grad=self.with_model(|model|model.loss_backward(ids,targets,budget))?;
         let mut tensors=Vec::new();
         tensors.try_reserve_exact(self.weights.len()).map_err(|_|Error::Budget)?;
@@ -241,6 +245,46 @@ impl FullModelTrainer{
         tensors.extend([&grad.final_norm,&grad.head]);
         let (gradient_norm,gradient_scale)=self.apply_gradients(&tensors,budget)?;
         Ok(FullStep{metrics:grad.metrics,step:self.steps,gradient_norm,gradient_scale})
+    }
+
+
+    /// Accumulate token-weighted microbatch gradients at unchanged weights,
+    /// then clip once and commit one AdamW update. Numeric scratch only.
+    pub fn step_batch(&mut self,batch:&[crate::corpus::TrainingWindow],budget:usize)->Result<FullStep,Error>{
+        if batch.is_empty(){return Err(Error::Shape);}
+        let accum_bytes=self.elements.checked_mul(8).ok_or(Error::Budget)?;
+        let scratch=budget.checked_sub(accum_bytes).ok_or(Error::Budget)?;
+        if scratch<self.elements.checked_mul(4).ok_or(Error::Budget)?{return Err(Error::Budget);}
+        let mut sums:Vec<Vec<f64>>=Vec::new();
+        sums.try_reserve_exact(self.weights.len()).map_err(|_|Error::Budget)?;
+        for w in &self.weights{sums.push(zeros(w.shape().elements())?);}
+        let (mut loss,mut accuracy,mut count)=(0.0,0.0,0usize);
+        for window in batch{
+            let grad=self.with_model(|model|model.loss_backward(&window.inputs,&window.targets,scratch))?;
+            let n=grad.metrics.supervised_tokens;
+            count=count.checked_add(n).ok_or(Error::Budget)?;
+            loss+=grad.metrics.loss*n as f64;
+            accuracy+=grad.metrics.accuracy*n as f64;
+            let mut tensors=vec![&grad.embedding];
+            for layer in &grad.blocks{tensors.extend(layer.tensors());}
+            tensors.extend([&grad.final_norm,&grad.head]);
+            if tensors.len()!=sums.len(){return Err(Error::Shape);}
+            for ((sum,g),w) in sums.iter_mut().zip(tensors).zip(&self.weights){
+                if g.shape()!=w.shape(){return Err(Error::Shape);}
+                for (a,&v) in sum.iter_mut().zip(f32_values(g)?){*a+=v as f64*n as f64;if !a.is_finite(){return Err(Error::NonFinite);}}
+            }
+        }
+        if count==0 || !loss.is_finite() || !accuracy.is_finite(){return Err(Error::NonFinite);}
+        let mut gradients=Vec::new();
+        gradients.try_reserve_exact(self.weights.len()).map_err(|_|Error::Budget)?;
+        for (sum,w) in sums.into_iter().zip(&self.weights){
+            let mut values=zeros::<f32>(sum.len())?;
+            for (v,s) in values.iter_mut().zip(sum){*v=(s/count as f64) as f32;}
+            gradients.push(Tensor::from_f32(w.shape().clone(),values,w.shape().bytes(4)?)?);
+        }
+        let refs=gradients.iter().collect::<Vec<_>>();
+        let (gradient_norm,gradient_scale)=self.apply_gradients(&refs,budget)?;
+        Ok(FullStep{metrics:Metrics{loss:loss/count as f64,accuracy:accuracy/count as f64,supervised_tokens:count},step:self.steps,gradient_norm,gradient_scale})
     }
 
     fn apply_gradients(&mut self,gradients:&[&Tensor],budget:usize)->Result<(f64,f64),Error>{
@@ -253,19 +297,38 @@ impl FullModelTrainer{
         let norm=sum.sqrt();
         if !norm.is_finite(){return Err(Error::NonFinite);}
         let scale=self.optimizer_config.clip_norm.map_or(1.0,|cap|if norm>cap{cap/norm}else{1.0});
-        let mut free=left(budget,gradients)?;
-        if self.elements.checked_mul(20).ok_or(Error::Budget)?>free{return Err(Error::Budget);}
+        // Only gradient payload is live scratch here. First verify every candidate
+        // without mutating state; second pass commits the same arithmetic in place.
+        // This removes the additional 20 bytes/parameter shadow model.
+        left(budget,gradients)?;
         let next_step=self.steps.checked_add(1).ok_or(Error::Budget)?;
-        let mut weights=Vec::new();let mut optimizers=Vec::new();
-        weights.try_reserve_exact(self.weights.len()).map_err(|_|Error::Budget)?;
-        optimizers.try_reserve_exact(self.optimizers.len()).map_err(|_|Error::Budget)?;
+        if self.optimizers.len()!=self.weights.len(){return Err(Error::Shape);}
         for ((w,opt),g) in self.weights.iter().zip(&self.optimizers).zip(gradients){
-            let (next,state)=opt.prepare(w,g,scale,free)?;
-            free=free.checked_sub(w.shape().bytes(20)?).ok_or(Error::Budget)?;
-            weights.push(next);optimizers.push(state);
+            let (wdata,gdata)=(f32_values(w)?,f32_values(g)?);
+            if opt.shape!=*w.shape() || opt.first.len()!=wdata.len() || opt.second.len()!=wdata.len() || opt.step!=self.steps{return Err(Error::Shape);}
+            let c=opt.config;
+            let bc1=1.0-c.beta1.powf(next_step as f64);
+            let bc2=1.0-c.beta2.powf(next_step as f64);
+            for i in 0..wdata.len(){
+                let (m,v,next)=adamw_candidate(c,bc1,bc2,opt.first[i],opt.second[i],wdata[i],gdata[i],scale);
+                if !m.is_finite() || !v.is_finite() || !next.is_finite(){return Err(Error::NonFinite);}
+            }
         }
-        // No fallible work after this point.
-        self.weights=weights;self.optimizers=optimizers;self.steps=next_step;
+        // All shapes, indices, arithmetic and step counters were verified above.
+        // No allocations or recoverable errors during commit.
+        for ((w,opt),g) in self.weights.iter_mut().zip(&mut self.optimizers).zip(gradients){
+            let wdata=w.f32_mut().expect("preflight verified FP32 weights");
+            let gdata=f32_values(g).expect("preflight verified FP32 gradients");
+            let c=opt.config;
+            let bc1=1.0-c.beta1.powf(next_step as f64);
+            let bc2=1.0-c.beta2.powf(next_step as f64);
+            for i in 0..wdata.len(){
+                let (m,v,next)=adamw_candidate(c,bc1,bc2,opt.first[i],opt.second[i],wdata[i],gdata[i],scale);
+                opt.first[i]=m;opt.second[i]=v;wdata[i]=next;
+            }
+            opt.step=next_step;
+        }
+        self.steps=next_step;
         Ok((norm,scale))
     }
 }
@@ -282,8 +345,8 @@ pub mod checkpoint {
     impl From<io::Error> for CheckpointError { fn from(e:io::Error)->Self{Self::Io(e)} }
     type Result<T>=std::result::Result<T,CheckpointError>;
 
-    // Standard SHA-256, with fixed-size working storage and no dependencies.
-    fn sha256(bytes:&[u8])->[u8;32]{
+    /// Standard SHA-256 for artifact integrity, with fixed-size working storage and no dependencies.
+    pub fn sha256(bytes:&[u8])->[u8;32]{
         const K:[u32;64]=[
           0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
           0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
@@ -857,6 +920,61 @@ mod tests{
         fs::remove_dir_all(dir).unwrap();
     }
 
+
+
+    #[test] fn scheduled_batch_resume_and_rollback(){
+        let mut a=FullModelTrainer::new(full_cfg(),parameters(),config(),FULL_BUDGET).unwrap();
+        let s=LearningRateSchedule{peak:0.01,minimum:0.001,warmup_steps:2,total_steps:6};
+        let batch=[crate::corpus::TrainingWindow{inputs:vec![0,1],targets:vec![Some(1),Some(2)]}];
+        a.step_batch_scheduled(&batch,s,FULL_BUDGET).unwrap();
+        let saved=a.checkpoint_bytes(FULL_BUDGET).unwrap();
+        let mut b=FullModelTrainer::from_checkpoint(&saved,FULL_BUDGET).unwrap();
+        assert!(b.step_batch_scheduled(&batch,s,1).is_err());
+        assert_eq!(b.checkpoint_bytes(FULL_BUDGET).unwrap(),saved);
+        a.step_batch_scheduled(&batch,s,FULL_BUDGET).unwrap();
+        b.step_batch_scheduled(&batch,s,FULL_BUDGET).unwrap();
+        assert_eq!(a.checkpoint_bytes(FULL_BUDGET).unwrap(),b.checkpoint_bytes(FULL_BUDGET).unwrap());
+    }
+    #[test] fn batch_single_matches_step_and_rollback(){
+        use crate::corpus::TrainingWindow;
+        let mut a=FullModelTrainer::new(full_cfg(),parameters(),config(),FULL_BUDGET).unwrap();
+        let mut b=FullModelTrainer::new(full_cfg(),parameters(),config(),FULL_BUDGET).unwrap();
+        let w=TrainingWindow{inputs:vec![0,1,2],targets:vec![Some(1),Some(2),None]};
+        let r=a.step(&w.inputs,&w.targets,FULL_BUDGET).unwrap();
+        let s=b.step_batch(&[w],FULL_BUDGET).unwrap();
+        assert_eq!(r.metrics.loss,s.metrics.loss);
+        assert_eq!(full_snapshot(&a),full_snapshot(&b));
+        let before=b.checkpoint_bytes(FULL_BUDGET).unwrap();
+        let batch=[TrainingWindow{inputs:vec![0],targets:vec![Some(1)]},TrainingWindow{inputs:vec![0],targets:vec![None]}];
+        assert!(b.step_batch(&batch,FULL_BUDGET).is_err());
+        assert!(b.step_batch(&batch[..1],1).is_err());
+        assert!(b.step_batch(&[],FULL_BUDGET).is_err());
+        assert_eq!(b.checkpoint_bytes(FULL_BUDGET).unwrap(),before);
+    }
+    #[test] fn batch_token_weighted_gradient_oracle(){
+        use crate::corpus::TrainingWindow;
+        let mut a=FullModelTrainer::new(full_cfg(),parameters(),config(),FULL_BUDGET).unwrap();
+        let mut b=FullModelTrainer::new(full_cfg(),parameters(),config(),FULL_BUDGET).unwrap();
+        let batch=[TrainingWindow{inputs:vec![0],targets:vec![Some(1)]},TrainingWindow{inputs:vec![1,2],targets:vec![Some(2),Some(0)]}];
+        let g1=b.with_model(|m|m.loss_backward(&batch[0].inputs,&batch[0].targets,FULL_BUDGET)).unwrap();
+        let g2=b.with_model(|m|m.loss_backward(&batch[1].inputs,&batch[1].targets,FULL_BUDGET)).unwrap();
+        let mut x=vec![&g1.embedding];let mut y=vec![&g2.embedding];
+        for l in &g1.blocks{x.extend(l.tensors());}
+        for l in &g2.blocks{y.extend(l.tensors());}
+        x.extend([&g1.final_norm,&g1.head]);y.extend([&g2.final_norm,&g2.head]);
+        let expected:Vec<_>=x.iter().zip(y).map(|(p,q)|{
+            let v=f32_values(p).unwrap().iter().zip(f32_values(q).unwrap()).map(|(&u,&v)|((u as f64+2.0*v as f64)/3.0) as f32).collect();
+            Tensor::from_f32(p.shape().clone(),v,FULL_BUDGET).unwrap()
+        }).collect();
+        let refs=expected.iter().collect::<Vec<_>>();
+        let (norm,scale)=b.apply_gradients(&refs,FULL_BUDGET).unwrap();
+        let report=a.step_batch(&batch,FULL_BUDGET).unwrap();
+        assert_eq!(report.step,1);assert_eq!(report.metrics.supervised_tokens,3);
+        close(report.metrics.loss,(g1.metrics.loss+2.0*g2.metrics.loss)/3.0,1e-12);
+        close(report.gradient_norm,norm,1e-12);close(report.gradient_scale,scale,1e-12);
+        assert_eq!(full_snapshot(&a),full_snapshot(&b));
+    }
+
     #[test] fn full_adamw_multistep_training_and_determinism(){
         let c=AdamWConfig{learning_rate:0.025,clip_norm:Some(1.0),..config()};
         let mut a=FullModelTrainer::new(full_cfg(),parameters(),c,FULL_BUDGET).unwrap();
@@ -904,9 +1022,11 @@ mod tests{
         let last=g.len()-1;g[last]=t(&[2,3],&[4.,0.,0.,0.,0.,0.]);
         let refs:Vec<_>=g.iter().collect();
         let before=full_snapshot(&a);
-        assert!(matches!(a.apply_gradients(&refs,24*n-1),Err(Error::Budget)));
+        assert!(matches!(a.apply_gradients(&refs,4*n-1),Err(Error::Budget)));
         assert_eq!(full_snapshot(&a),before);
-        let (norm,scale)=a.apply_gradients(&refs,24*n).unwrap();
+        let expected:Vec<_>=a.weights.iter().zip(&a.optimizers).zip(&refs).map(|((w,opt),g)|opt.prepare(w,g,0.2,FULL_BUDGET).unwrap()).collect();
+        let (norm,scale)=a.apply_gradients(&refs,4*n).unwrap();
+        for ((w,opt),(ew,eo)) in a.weights.iter().zip(&a.optimizers).zip(expected){assert_eq!(f32_values(w).unwrap(),f32_values(&ew).unwrap());assert_eq!(opt.first,eo.first);assert_eq!(opt.second,eo.second);}
         close(norm,5.,1e-12);close(scale,0.2,1e-12);
         close(a.optimizers[0].first[0],0.06,1e-12);
         close(a.optimizers[last].first[0],0.08,1e-12);
@@ -983,6 +1103,30 @@ mod tests{
         assert_eq!(opt.steps(),1);
     }
 
+    #[test] fn adamw_multistep_scalar_oracle(){
+        let c=AdamWConfig{learning_rate:0.01,beta1:0.9,beta2:0.999,
+            epsilon:1e-8,weight_decay:0.1,clip_norm:None};
+        let mut w=t(&[1],&[2.]);
+        let mut opt=AdamW::new(w.shape().clone(),c,16).unwrap();
+        // Independent closed-form moment sums, including zero and reversed gradients.
+        let history=[3.0_f32,-2.0,0.0,1.0,-4.0];
+        let mut expected=2.0_f32;
+        for (i,&g) in history.iter().enumerate(){
+            let n=(i+1) as i32;
+            let m:f64=history[..=i].iter().enumerate().map(|(j,&x)|
+                0.1*0.9_f64.powi((i-j) as i32)*x as f64).sum();
+            let v:f64=history[..=i].iter().enumerate().map(|(j,&x)|
+                0.001*0.999_f64.powi((i-j) as i32)*(x as f64).powi(2)).sum();
+            expected=(expected as f64*0.999-0.01*(m/(1.0-0.9_f64.powi(n)))/
+                ((v/(1.0-0.999_f64.powi(n))).sqrt()+1e-8)) as f32;
+            w=opt.update(&w,&t(&[1],&[g]),20).unwrap();
+            close(f32_values(&w).unwrap()[0] as f64,expected as f64,1e-6);
+            close(opt.first[0],m,1e-12);
+            close(opt.second[0],v,1e-12);
+            assert_eq!(opt.steps(),(i+1) as u64);
+        }
+    }
+
     #[test] fn adamw_transaction_and_budget(){
         let w=t(&[1],&[f32::MAX]);let g=t(&[1],&[1.]);
         let mut opt=AdamW::new(w.shape().clone(),AdamWConfig{learning_rate:1e308,weight_decay:1e308,..config()},16).unwrap();
@@ -1022,5 +1166,50 @@ mod tests{
         let q=Tensor::zeros(Shape::new(&[1,2]).unwrap(),DType::I8,8).unwrap();
         assert!(matches!(cross_entropy(&q,&[Some(0)],8),Err(Error::Shape)));
         assert!(matches!(AdamW::new(l.shape().clone(),AdamWConfig{beta1:1.,..config()},32),Err(Error::Shape)));
+    }
+}
+
+#[derive(Clone,Copy,Debug)]
+pub struct LearningRateSchedule{
+    pub peak:f64,pub minimum:f64,pub warmup_steps:u64,pub total_steps:u64,
+}
+impl LearningRateSchedule{
+    /// Index is the upcoming optimizer update, starting at one.
+    pub fn rate(self,step:u64)->Result<f64,Error>{
+        if !self.peak.is_finite() || !self.minimum.is_finite() || self.minimum<=0.0 || self.peak<self.minimum || self.total_steps==0 || self.warmup_steps>=self.total_steps || step==0{return Err(Error::Shape);}
+        if step>=self.total_steps{return Ok(self.minimum);}
+        if step<=self.warmup_steps{return Ok(self.minimum+(self.peak-self.minimum)*(step as f64/self.warmup_steps as f64));}
+        let progress=(step-self.warmup_steps) as f64/(self.total_steps-self.warmup_steps) as f64;
+        Ok(self.minimum+(self.peak-self.minimum)*0.5*(1.0+(std::f64::consts::PI*progress).cos()))
+    }
+}
+impl FullModelTrainer{
+    /// Resume with the same schedule configuration and the restored step counter.
+    /// On failure restore the previous learning rate as well as model state.
+    pub fn step_batch_scheduled(&mut self,batch:&[crate::corpus::TrainingWindow],schedule:LearningRateSchedule,budget:usize)->Result<FullStep,Error>{
+        let rate=schedule.rate(self.steps.checked_add(1).ok_or(Error::Budget)?)?;
+        let previous=self.optimizer_config.learning_rate;
+        self.optimizer_config.learning_rate=rate;
+        for opt in &mut self.optimizers{opt.config.learning_rate=rate;}
+        let result=self.step_batch(batch,budget);
+        if result.is_err(){
+            self.optimizer_config.learning_rate=previous;
+            for opt in &mut self.optimizers{opt.config.learning_rate=previous;}
+        }
+        result
+    }
+}
+#[cfg(test)]
+mod schedule_tests{
+    use super::*;
+    #[test] fn warmup_decay_and_boundaries(){
+        let s=LearningRateSchedule{peak:0.01,minimum:0.001,warmup_steps:2,total_steps:6};
+        assert!((s.rate(1).unwrap()-0.0055).abs()<1e-12);
+        assert!((s.rate(2).unwrap()-0.01).abs()<1e-12);
+        assert!((s.rate(4).unwrap()-0.0055).abs()<1e-12);
+        assert_eq!(s.rate(6).unwrap(),0.001);
+        assert_eq!(s.rate(100).unwrap(),0.001);
+        assert!(s.rate(0).is_err());
+        assert!(LearningRateSchedule{warmup_steps:6,..s}.rate(1).is_err());
     }
 }
