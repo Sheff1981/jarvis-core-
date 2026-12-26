@@ -781,6 +781,14 @@ mod acquisition_manifest_tests{
         let metadata=store_acquisition_metadata(&root,&m,raw.as_bytes()).unwrap();
         assert_eq!(std::fs::read_to_string(&metadata).unwrap(),m.to_tsv().unwrap());
         assert_eq!(audit_acquisition_record(&metadata,&root).unwrap().to_tsv().unwrap(),m.to_tsv().unwrap());
+        let originals_dir=root.join("originals");
+        let metadata_dir=root.join("metadata");
+        store_acquisition_original(&originals_dir,&m,raw.as_bytes()).unwrap();
+        store_acquisition_metadata(&metadata_dir,&m,raw.as_bytes()).unwrap();
+        assert_eq!(audit_acquisition_library(&metadata_dir,&originals_dir,10).unwrap(),AcquisitionAudit{records:1,originals:1});
+        assert!(audit_acquisition_library(&metadata_dir,&originals_dir,0).is_err());
+        std::fs::write(originals_dir.join("orphan.original"),b"orphan").unwrap();
+        assert!(audit_acquisition_library(&metadata_dir,&originals_dir,10).is_err());
         assert!(AcquisitionManifest::from_tsv("invalid").is_err());
         assert_eq!(store_acquisition_metadata(&root,&m,raw.as_bytes()).unwrap(),metadata);
         assert!(store_acquisition_metadata(&root,&m,b"wrong").is_err());
@@ -893,4 +901,37 @@ pub fn audit_acquisition_record(metadata:&std::path::Path,originals:&std::path::
     let staged=stage_local_text(&path,m.original_bytes)?;
     if !m.verify_original(staged.text.as_bytes()){return Err(io::Error::other("Original digest mismatch"));}
     Ok(m)
+}
+
+#[derive(Debug,PartialEq,Eq)]
+pub struct AcquisitionAudit {pub records:usize,pub originals:usize}
+/// Strict offline audit. Run with no concurrent writers.
+pub fn audit_acquisition_library(metadata:&std::path::Path,originals:&std::path::Path,max_entries:usize)->io::Result<AcquisitionAudit>{
+    use std::collections::BTreeSet;
+    if max_entries==0{return Err(io::Error::other("Invalid audit budget"));}
+    for root in [metadata,originals]{
+        if !std::fs::symlink_metadata(root)?.is_dir(){return Err(io::Error::other("Invalid acquisition directory"));}
+    }
+    if std::fs::canonicalize(metadata)?==std::fs::canonicalize(originals)?{return Err(io::Error::other("Acquisition directories must be separate"));}
+    let mut referenced=BTreeSet::new();
+    let mut records=0usize;
+    for entry in std::fs::read_dir(metadata)?{
+        if records>=max_entries{return Err(io::Error::other("Metadata audit budget exceeded"));}
+        let m=audit_acquisition_record(&entry?.path(),originals)?;
+        let hash=m.original_sha256.iter().map(|b|format!("{b:02x}")).collect::<String>();
+        referenced.insert(format!("{hash}.original"));
+        records+=1;
+    }
+    let mut count=0usize;
+    for entry in std::fs::read_dir(originals)?{
+        if count>=max_entries{return Err(io::Error::other("Original audit budget exceeded"));}
+        let entry=entry?;
+        let name=entry.file_name();
+        if !entry.file_type()?.is_file() || !name.to_str().is_some_and(|n|referenced.remove(n)){
+            return Err(io::Error::other("Unexpected or orphaned original"));
+        }
+        count+=1;
+    }
+    if !referenced.is_empty(){return Err(io::Error::other("Missing originals"));}
+    Ok(AcquisitionAudit{records,originals:count})
 }
