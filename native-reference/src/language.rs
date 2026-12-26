@@ -322,6 +322,37 @@ mod tests {
         assert_eq!(&values(&g.embedding).unwrap()[4..],&[0.,0.]);
     }
 
+    #[test] fn full_model_directional_gradient_multiple_scales(){
+        let p=parameters();
+        for scale in [0.5_f32,1.0,2.0] {
+            let weights:Vec<Tensor>=p.iter().map(|w|{
+                let data:Vec<f32>=values(w).unwrap().iter().map(|&x|x*scale).collect();
+                t(w.shape().dims(),&data)
+            }).collect();
+            let g=gradients(&weights);
+            let grads=flat_grad(&g);
+            for phase in 0..3 {
+                let direction=|i:usize,j:usize| if (i+j+phase)%3==0 { -1.0_f32 } else { 0.5_f32 };
+                let analytic:f64=grads.iter().enumerate().map(|(i,w)|
+                    values(w).unwrap().iter().enumerate().map(|(j,&x)|x as f64*direction(i,j) as f64).sum::<f64>()
+                ).sum();
+                let shifted=|delta:f32|{
+                    let changed:Vec<Tensor>=weights.iter().enumerate().map(|(i,w)|{
+                        let data:Vec<f32>=values(w).unwrap().iter().enumerate().map(|(j,&x)|x+delta*direction(i,j)).collect();
+                        t(w.shape().dims(),&data)
+                    }).collect();
+                    loss(&changed)
+                };
+                let eps=0.001_f32;
+                let numeric=(shifted(eps)-shifted(-eps))/(2.0*eps as f64);
+                assert!(numeric.is_finite() && analytic.is_finite());
+                let error=(numeric-analytic).abs();
+                assert!(error<0.003+0.02*numeric.abs().max(analytic.abs()),
+                    "scale {scale}, phase {phase}: numeric={numeric}, analytic={analytic}, error={error}");
+            }
+        }
+    }
+
     #[test] fn full_model_gradient_step_lowers_loss(){
         let p=parameters();let g=gradients(&p);let before=g.metrics.loss;
         let grads=flat_grad(&g);
