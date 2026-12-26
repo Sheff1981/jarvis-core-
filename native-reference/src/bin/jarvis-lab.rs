@@ -1280,6 +1280,126 @@ fn creator_train(epochs:usize,output:Option<&std::path::Path>)->io::Result<Strin
 }
 // Explicitly selected local chat mode. The title is presentation, not proof of
 // identity, and does not change permissions or the model's raw generated answer.
+
+// Continual personalization of an existing general dialogue bundle. The old
+// tokenizer and optimizer are restored; general training rows are replayed.
+// Held-out prompts are never used for selection or parameter updates.
+fn creator_integrate(input:&std::path::Path,output:&std::path::Path,epochs:usize)->io::Result<String>{
+    use jarvis_native_reference::{corpus::TrainingWindow,training::{FullModelTrainer,LearningRateSchedule}};
+    if !(1..=100).contains(&epochs) || output.exists(){return Err(io::Error::other("Invalid epochs or existing output"));}
+    const TOLERANCE:f64=0.15;
+    let err=|e:jarvis_native_reference::Error|io::Error::other(format!("{e:?}"));
+    let old=include_str!("../../corpora/dialogue-ru-v2/train.tsv");
+    let valid=include_str!("../../corpora/dialogue-ru-v2/validation.tsv");
+    let test=include_str!("../../corpora/dialogue-ru-v2/test.tsv");
+    let mixed_train=format!("{}\n{}",old.trim_end(),CREATOR_TRAIN);
+    let mixed_valid=format!("{}\n{}",valid.trim_end(),CREATOR_VALIDATION);
+    let mixed_test=format!("{}\n{}",test.trim_end(),CREATOR_TEST);
+    dialogue_corpus_check(&mixed_train,&mixed_valid,4096)?;
+    dialogue_corpus_check(&format!("{}\n{}",mixed_train.trim_end(),mixed_valid.trim_end()),&mixed_test,4096)?;
+    let (tok,mut t)=load_dialogue_bundle(input)?;
+    let artifact=tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?;
+    let initial_step=t.steps();
+    let encode=|data:&str|->io::Result<Vec<TrainingWindow>>{
+        data.lines().map(|line|{
+            let (q,a)=line.split_once('\t').ok_or_else(||io::Error::other("Invalid TSV"))?;
+            let (inputs,targets)=bpe_instruction(&tok,q,a,t.config().max_context.min(512)).map_err(err)?;
+            Ok(TrainingWindow{inputs,targets})
+        }).collect()
+    };
+    let old_rows=encode(old)?;
+    let new_rows=encode(CREATOR_TRAIN)?;
+    let old_valid=encode(valid)?;
+    let new_valid=encode(CREATOR_VALIDATION)?;
+    let old_test=encode(test)?;
+    let loss=|model:&FullModelTrainer,rows:&[TrainingWindow]|->io::Result<f64>{
+        let mut sum=0.0;let mut targets=0usize;
+        for w in rows{
+            let m=model.evaluate(&w.inputs,&w.targets,DIALOGUE_BUDGET).map_err(err)?;
+            sum+=m.loss*m.supervised_tokens as f64;
+            targets+=m.supervised_tokens;
+        }
+        let value=sum/targets as f64;
+        if !value.is_finite(){return Err(io::Error::other("Invalid retention loss"));}
+        Ok(value)
+    };
+    let answers=|model:&FullModelTrainer,data:&str|->Vec<(String,bool)>{
+        data.lines().map(|line|{
+            let(q,a)=line.split_once('\t').unwrap();
+            let generated=dialogue_answer(&tok,model,q).unwrap_or_else(|e|format!("ERROR: {e}"));
+            let ok=generated==a;
+            (generated,ok)
+        }).collect()
+    };
+    let retained=|before:&[(String,bool)],after:&[(String,bool)]|->bool{
+        before.len()==after.len() && before.iter().zip(after).all(|(b,a)|!b.1 || a.1)
+    };
+    let hits=|rows:&[(String,bool)]|rows.iter().filter(|x|x.1).count();
+    let old_train_base=loss(&t,&old_rows)?;
+    let old_valid_base=loss(&t,&old_valid)?;
+    let old_valid_answers=answers(&t,valid);
+    let old_test_base=loss(&t,&old_test)?;
+    let old_test_answers=answers(&t,test);
+    let new_valid_base=loss(&t,&new_valid)?;
+    // Constant low learning rate, with the original AdamW moments and step
+    // counter retained. Schedule is indexed by global, not local steps.
+    let schedule=LearningRateSchedule{peak:0.0003,minimum:0.0003,warmup_steps:0,total_steps:1};
+    let mut best_loss=new_valid_base;
+    let mut best=None;
+    let mut chosen_epoch=0;
+    let mut rng=initial_step.wrapping_add(42).max(1);
+    for epoch in 1..=epochs{
+        let mut rows:Vec<&TrainingWindow>=old_rows.iter().chain(new_rows.iter()).chain(new_rows.iter()).collect();
+        for i in (1..rows.len()).rev(){
+            rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;
+            rows.swap(i,(rng%(i as u64+1)) as usize);
+        }
+        for row in rows{
+            t.step_batch_scheduled(std::slice::from_ref(row),schedule,DIALOGUE_BUDGET).map_err(err)?;
+        }
+        let general=loss(&t,&old_valid)?;
+        let replay=loss(&t,&old_rows)?;
+        let creator=loss(&t,&new_valid)?;
+        let mut candidate=false;
+        if general<=old_valid_base+TOLERANCE && replay<=old_train_base+TOLERANCE && creator<best_loss{
+            let v=answers(&t,valid);
+            let c=answers(&t,CREATOR_VALIDATION);
+            if retained(&old_valid_answers,&v) && hits(&c)==c.len(){
+                best_loss=creator;
+                chosen_epoch=epoch;
+                best=Some(t.checkpoint_bytes(DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?);
+                candidate=true;
+            }
+        }
+        println!("personalize epoch={epoch} general_val={general:.6} replay={replay:.6} creator_val={creator:.6} selected={candidate}");
+    }
+    let bytes=best.ok_or_else(||io::Error::other("No checkpoint met creator and general validation gates; original unchanged"))?;
+    drop(t);
+    let restored=FullModelTrainer::from_checkpoint(&bytes,DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    let general_test=answers(&restored,test);
+    let creator_test=answers(&restored,CREATOR_TEST);
+    let general_loss=loss(&restored,&old_test)?;
+    let general_valid=loss(&restored,&old_valid)?;
+    let general_train=loss(&restored,&old_rows)?;
+    let mut report=format!("creator integration: parameters={} initial_steps={initial_step} final_steps={} chosen_epoch={chosen_epoch}\nGeneral training loss: {old_train_base:.6} -> {general_train:.6}\nGeneral validation loss: {old_valid_base:.6} -> {general_valid:.6}\nGeneral held-out loss: {old_test_base:.6} -> {general_loss:.6}\nGeneral held-out exact match: {}/{} -> {}/{}\nCreator validation loss: {new_valid_base:.6} -> {best_loss:.6}\nCreator held-out exact match: {}/{}\n",restored.parameter_count(),restored.steps(),hits(&old_test_answers),old_test_answers.len(),hits(&general_test),general_test.len(),hits(&creator_test),creator_test.len());
+    for (line,(generated,ok)) in test.lines().zip(&general_test).chain(CREATOR_TEST.lines().zip(&creator_test)){
+        let (q,_)=line.split_once('\t').unwrap();
+        report.push_str(&format!("{q} => {generated} [{}]\n",if *ok{"PASS"}else{"FAIL"}));
+    }
+    println!("{report}");
+    // Final check only. No fallback selection based on held-out outcomes.
+    if !retained(&old_test_answers,&general_test) || general_loss>old_test_base+TOLERANCE || hits(&creator_test)!=creator_test.len(){
+        return Err(io::Error::other("Held-out retention or creator gate failed; no personalized bundle published"));
+    }
+    save_dialogue_bundle(output,&artifact,&bytes)?;
+    let (saved_tok,saved)=load_dialogue_bundle(output)?;
+    if saved.steps()!=restored.steps() || saved_tok.to_artifact(DIALOGUE_BUDGET).map_err(err)?!=artifact{
+        return Err(io::Error::other("Personalized bundle verification failed"));
+    }
+    report.push_str("PASS: existing bundle retained; personalized bundle published\n");
+    Ok(report)
+}
+
 fn creator_address(answer:&str)->String{
     if answer.contains("Создатель"){answer.to_owned()}else{format!("Создатель, {answer}")}
 }
@@ -1296,6 +1416,11 @@ fn main()->io::Result<()>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     let bundle=if args.len()==2 && args[0]=="dialogue-serve"{Some(load_dialogue_bundle(std::path::Path::new(&args[1]))?)}else{None};
     if !args.is_empty() && bundle.is_none(){
+        if args.len()==4 && args[0]=="creator-integrate"{
+            let epochs=args[3].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
+            println!("{}",creator_integrate(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),epochs)?);
+            return Ok(());
+        }
         if args.len()==3 && args[0]=="creator-train"{
             let epochs=args[1].to_string_lossy().parse::<usize>().map_err(io::Error::other)?;
             creator_train(epochs,Some(std::path::Path::new(&args[2])))?;
@@ -1396,7 +1521,7 @@ fn main()->io::Result<()>{
             println!("{}",trained_generate(std::path::Path::new(&args[1]),prompt)?);return Ok(());
         }
         if args.len()==3 && args[0]=="train-resume"{println!("{}",resume_training(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?);return Ok(()); }
-        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [creator-train EPOCHS OUTPUT | creator-chat BUNDLE | library-pretrain DOCS META NEW_DIR EPOCHS | library-pretrain-pause DOCS META NEW_DIR EPOCHS STOP_AFTER | library-pretrain-resume OLD_RUN NEW_DIR [INTERVAL] | library-pretrain-steps DOCS META NEW_DIR EPOCHS INTERVAL STOP_STEP_OR_0 | train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
+        if args.len()!=2 || args[0]!="train-save"{return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: jarvis-lab [creator-integrate INPUT OUTPUT EPOCHS | creator-train EPOCHS OUTPUT | creator-chat BUNDLE | library-pretrain DOCS META NEW_DIR EPOCHS | library-pretrain-pause DOCS META NEW_DIR EPOCHS STOP_AFTER | library-pretrain-resume OLD_RUN NEW_DIR [INTERVAL] | library-pretrain-steps DOCS META NEW_DIR EPOCHS INTERVAL STOP_STEP_OR_0 | train-save PATH | train-resume INPUT OUTPUT | generate-trained PATH PROMPT | train-text INPUT CORPUS OUTPUT | dataset-stats ROOT | train-dataset INPUT ROOT OUTPUT | train-epochs INPUT ROOT NEW_DIR EPOCHS PATIENCE | train-instructions INPUT TSV OUTPUT EPOCHS | dialogue-check TRAIN VALIDATION CONTEXT]"));}
         let report=training_experiment(Some(std::path::Path::new(&args[1]))).map_err(|e|io::Error::other(format!("{e:?}")))?;
         println!("{report}");return Ok(());
     }
