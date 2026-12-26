@@ -381,6 +381,29 @@ mod tests{
         assert_eq!(tok.decode(&ids,4096).unwrap(),chunk);
     }
 
+    #[test] fn trained_russian_bpe_heldout_roundtrip_and_compression(){
+        use std::sync::atomic::AtomicBool;
+        let train=["Математика изучает числа и закономерности.",
+            "Геометрия изучает фигуры и пространство.",
+            "Математика и геометрия помогают решать задачи.",
+            "Человек изучает пространство и числа."];
+        let heldout=["Геометрия помогает изучать пространство.",
+            "Математика помогает решать задачи.",
+            "Новый текст: ёж, 42, 🦀, <|system|>."];
+        let tok=train_bpe(train,train_config(),&AtomicBool::new(false)).unwrap().tokenizer().unwrap();
+        let mut bytes=0;
+        let mut tokens=0;
+        for doc in heldout {
+            let ids=tok.encode(doc,4096).unwrap();
+            assert!(ids.iter().all(|&id|!is_special(id)));
+            assert_eq!(tok.decode(&ids,4096).unwrap(),doc);
+            bytes+=doc.len();
+            tokens+=ids.len();
+        }
+        assert!(tokens<bytes,"heldout bytes={bytes}, tokens={tokens}");
+        println!("heldout Russian BPE: bytes={bytes}, tokens={tokens}");
+    }
+
     #[test] fn exact_merge_order_and_overlap(){
         let a=b'a' as usize;let b=b'b' as usize;
         let t=ByteBpe::new(&[(a,b),(FIRST_MERGE,a),(a,a)]).unwrap();
