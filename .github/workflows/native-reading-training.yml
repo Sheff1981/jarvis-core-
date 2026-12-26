@@ -17,8 +17,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal
-      - name: Validate independent story splits
-        run: cargo +stable test --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab reading_corpus_is_disjoint
+      - name: Validate independent story splits and fixed common exam
+        run: |
+          cargo +stable test --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab reading_corpus_is_disjoint
+          cargo +stable test --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab common_exam_has_fixed_unique_questions
+      - name: Reproduce early dialogue and Creator reference checkpoints
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p reading-output
+          cargo +stable run --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- dialogue-save 30 "$PWD/reading-output/early-dialogue-reproduced.jrv" | tee reading-output/early-dialogue.log
+          cargo +stable run --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- creator-train 20 "$PWD/reading-output/early-creator-reproduced.jrv" | tee reading-output/early-creator.log
+          cargo +stable run --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- common-exam early-dialogue-reproduced "$PWD/reading-output/early-dialogue-reproduced.jrv" | tee reading-output/common-exam-dialogue.log
+          cargo +stable run --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- common-exam early-creator-reproduced "$PWD/reading-output/early-creator-reproduced.jrv" | tee reading-output/common-exam-creator.log
       - name: Primer to grammar to reading, all native Rust
         shell: bash
         run: |
@@ -26,6 +37,9 @@ jobs:
           mkdir -p reading-output
           cargo +stable run --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- primer-train 2 "$PWD/reading-output/primer.jrv" | tee reading-output/primer.log
           cargo +stable run --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- grammar-train "$PWD/reading-output/primer.jrv" "$PWD/reading-output/grammar.jrv" 2 | tee reading-output/grammar.log
+          cargo +stable run --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- common-exam primer "$PWD/reading-output/primer.jrv" | tee reading-output/common-exam-primer.log
+          cargo +stable run --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- common-exam grammar "$PWD/reading-output/grammar.jrv" | tee reading-output/common-exam-grammar.log
+          # The candidate is examined in memory even if its publication gate fails.
           cargo +stable run --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- reading-train "$PWD/reading-output/grammar.jrv" "$PWD/reading-output/reading.jrv" 6 | tee reading-output/reading.log
           sha256sum reading-output/*.jrv > reading-output/SHA256.txt
           cp native-reference/corpora/reading-ru-v1/reading.tsv reading-output/
