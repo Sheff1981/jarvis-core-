@@ -142,11 +142,7 @@ impl AdamW{
         second.try_reserve_exact(w.len()).map_err(|_|Error::Budget)?;
         out.try_reserve_exact(w.len()).map_err(|_|Error::Budget)?;
         for i in 0..w.len(){
-            let grad=g[i] as f64*scale;
-            let m=c.beta1*self.first[i]+(1.0-c.beta1)*grad;
-            let v=c.beta2*self.second[i]+(1.0-c.beta2)*grad*grad;
-            let next=w[i] as f64-c.learning_rate*(m/bc1/((v/bc2).sqrt()+c.epsilon)+c.weight_decay*w[i] as f64);
-            let next=next as f32;
+            let (m,v,next)=adamw_candidate(c,bc1,bc2,self.first[i],self.second[i],w[i],g[i],scale);
             if !m.is_finite() || !v.is_finite() || !next.is_finite(){return Err(Error::NonFinite);}
             first.push(m);second.push(v);out.push(next);
         }
@@ -155,6 +151,14 @@ impl AdamW{
     }
 }
 
+// Shared arithmetic for allocating reference and two-pass in-place transaction.
+fn adamw_candidate(c:AdamWConfig,bc1:f64,bc2:f64,first:f64,second:f64,w:f32,g:f32,scale:f64)->(f64,f64,f32){
+    let grad=g as f64*scale;
+    let m=c.beta1*first+(1.0-c.beta1)*grad;
+    let v=c.beta2*second+(1.0-c.beta2)*grad*grad;
+    let next=w as f64-c.learning_rate*(m/bc1/((v/bc2).sqrt()+c.epsilon)+c.weight_decay*w as f64);
+    (m,v,next as f32)
+}
 /// Full model owns FP32 parameters and FP64 AdamW moments.
 /// Parameter order: embedding; for each block attention_norm, q, k, v, o,
 /// ffn_norm, gate, up, down; then final_norm and independent output head.
@@ -232,7 +236,7 @@ impl FullModelTrainer{
     /// each fit. The latter requires 24 bytes per parameter.
     /// Any failure preserves every weight, moment and step counter.
     pub fn step(&mut self,ids:&[usize],targets:&[Option<usize>],budget:usize)->Result<FullStep,Error>{
-        if self.elements.checked_mul(24).ok_or(Error::Budget)?>budget{return Err(Error::Budget);}
+        if self.elements.checked_mul(4).ok_or(Error::Budget)?>budget{return Err(Error::Budget);}
         let grad=self.with_model(|model|model.loss_backward(ids,targets,budget))?;
         let mut tensors=Vec::new();
         tensors.try_reserve_exact(self.weights.len()).map_err(|_|Error::Budget)?;
@@ -250,7 +254,7 @@ impl FullModelTrainer{
         if batch.is_empty(){return Err(Error::Shape);}
         let accum_bytes=self.elements.checked_mul(8).ok_or(Error::Budget)?;
         let scratch=budget.checked_sub(accum_bytes).ok_or(Error::Budget)?;
-        if scratch<self.elements.checked_mul(24).ok_or(Error::Budget)?{return Err(Error::Budget);}
+        if scratch<self.elements.checked_mul(4).ok_or(Error::Budget)?{return Err(Error::Budget);}
         let mut sums:Vec<Vec<f64>>=Vec::new();
         sums.try_reserve_exact(self.weights.len()).map_err(|_|Error::Budget)?;
         for w in &self.weights{sums.push(zeros(w.shape().elements())?);}
@@ -293,19 +297,38 @@ impl FullModelTrainer{
         let norm=sum.sqrt();
         if !norm.is_finite(){return Err(Error::NonFinite);}
         let scale=self.optimizer_config.clip_norm.map_or(1.0,|cap|if norm>cap{cap/norm}else{1.0});
-        let mut free=left(budget,gradients)?;
-        if self.elements.checked_mul(20).ok_or(Error::Budget)?>free{return Err(Error::Budget);}
+        // Only gradient payload is live scratch here. First verify every candidate
+        // without mutating state; second pass commits the same arithmetic in place.
+        // This removes the additional 20 bytes/parameter shadow model.
+        left(budget,gradients)?;
         let next_step=self.steps.checked_add(1).ok_or(Error::Budget)?;
-        let mut weights=Vec::new();let mut optimizers=Vec::new();
-        weights.try_reserve_exact(self.weights.len()).map_err(|_|Error::Budget)?;
-        optimizers.try_reserve_exact(self.optimizers.len()).map_err(|_|Error::Budget)?;
+        if self.optimizers.len()!=self.weights.len(){return Err(Error::Shape);}
         for ((w,opt),g) in self.weights.iter().zip(&self.optimizers).zip(gradients){
-            let (next,state)=opt.prepare(w,g,scale,free)?;
-            free=free.checked_sub(w.shape().bytes(20)?).ok_or(Error::Budget)?;
-            weights.push(next);optimizers.push(state);
+            let (wdata,gdata)=(f32_values(w)?,f32_values(g)?);
+            if opt.shape!=*w.shape() || opt.first.len()!=wdata.len() || opt.second.len()!=wdata.len() || opt.step!=self.steps{return Err(Error::Shape);}
+            let c=opt.config;
+            let bc1=1.0-c.beta1.powf(next_step as f64);
+            let bc2=1.0-c.beta2.powf(next_step as f64);
+            for i in 0..wdata.len(){
+                let (m,v,next)=adamw_candidate(c,bc1,bc2,opt.first[i],opt.second[i],wdata[i],gdata[i],scale);
+                if !m.is_finite() || !v.is_finite() || !next.is_finite(){return Err(Error::NonFinite);}
+            }
         }
-        // No fallible work after this point.
-        self.weights=weights;self.optimizers=optimizers;self.steps=next_step;
+        // All shapes, indices, arithmetic and step counters were verified above.
+        // No allocations or recoverable errors during commit.
+        for ((w,opt),g) in self.weights.iter_mut().zip(&mut self.optimizers).zip(gradients){
+            let wdata=w.f32_mut().expect("preflight verified FP32 weights");
+            let gdata=f32_values(g).expect("preflight verified FP32 gradients");
+            let c=opt.config;
+            let bc1=1.0-c.beta1.powf(next_step as f64);
+            let bc2=1.0-c.beta2.powf(next_step as f64);
+            for i in 0..wdata.len(){
+                let (m,v,next)=adamw_candidate(c,bc1,bc2,opt.first[i],opt.second[i],wdata[i],gdata[i],scale);
+                opt.first[i]=m;opt.second[i]=v;wdata[i]=next;
+            }
+            opt.step=next_step;
+        }
+        self.steps=next_step;
         Ok((norm,scale))
     }
 }
@@ -999,9 +1022,11 @@ mod tests{
         let last=g.len()-1;g[last]=t(&[2,3],&[4.,0.,0.,0.,0.,0.]);
         let refs:Vec<_>=g.iter().collect();
         let before=full_snapshot(&a);
-        assert!(matches!(a.apply_gradients(&refs,24*n-1),Err(Error::Budget)));
+        assert!(matches!(a.apply_gradients(&refs,4*n-1),Err(Error::Budget)));
         assert_eq!(full_snapshot(&a),before);
-        let (norm,scale)=a.apply_gradients(&refs,24*n).unwrap();
+        let expected:Vec<_>=a.weights.iter().zip(&a.optimizers).zip(&refs).map(|((w,opt),g)|opt.prepare(w,g,0.2,FULL_BUDGET).unwrap()).collect();
+        let (norm,scale)=a.apply_gradients(&refs,4*n).unwrap();
+        for ((w,opt),(ew,eo)) in a.weights.iter().zip(&a.optimizers).zip(expected){assert_eq!(f32_values(w).unwrap(),f32_values(&ew).unwrap());assert_eq!(opt.first,eo.first);assert_eq!(opt.second,eo.second);}
         close(norm,5.,1e-12);close(scale,0.2,1e-12);
         close(a.optimizers[0].first[0],0.06,1e-12);
         close(a.optimizers[last].first[0],0.08,1e-12);
