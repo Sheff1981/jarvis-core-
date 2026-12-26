@@ -18,6 +18,7 @@ jobs:
       - name: Train on original Russian educational prose and evaluate held-out splits
         working-directory: native-reference
         env:
+          JARVIS_PILOT_EPOCHS: '20'
           JARVIS_PILOT_EXPORT: ${{ runner.temp }}/jarvis-original-pilot
         run: cargo test --release --bin jarvis-lab original_ru_pilot_end_to_end -- --nocapture
       - name: Attach immutable source corpus
