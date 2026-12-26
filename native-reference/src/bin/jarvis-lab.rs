@@ -1024,6 +1024,9 @@ fn library_pretrain_start(root:&std::path::Path,meta:&std::path::Path,output:&st
     library_pretrain_start_steps(root,meta,output,epochs,stop_after,16,None)
 }
 fn library_pretrain_start_steps(root:&std::path::Path,meta:&std::path::Path,output:&std::path::Path,epochs:usize,stop_after:usize,checkpoint_every:u64,stop_step:Option<u64>)->io::Result<()>{
+    library_pretrain_start_scaled(root,meta,output,epochs,stop_after,checkpoint_every,stop_step,false)
+}
+fn library_pretrain_start_scaled(root:&std::path::Path,meta:&std::path::Path,output:&std::path::Path,epochs:usize,stop_after:usize,checkpoint_every:u64,stop_step:Option<u64>,scale10m:bool)->io::Result<()>{
     use jarvis_native_reference::{
         corpus::{DiskCorpus,DatasetSplit,visit_dataset,write_token_dataset},
         tokenizer::{train_bpe,BpeTrainConfig,BpeStop},
@@ -1069,7 +1072,7 @@ fn library_pretrain_start_steps(root:&std::path::Path,meta:&std::path::Path,outp
     let encoded=write_token_dataset(&mut snapshot,&corpus,meta,&tok,SEED,MAX_TOKENS)?;
     let dataset=snapshot.0;
     if encoded!=split || dataset.len()>16*1024*1024{return Err(io::Error::other("Dataset changed or exceeded snapshot budget"));}
-    run_library_pretrain(output,&dataset,&artifact,epochs,stop_after,None,checkpoint_every,stop_step)
+    run_library_pretrain_scaled(output,&dataset,&artifact,epochs,stop_after,None,checkpoint_every,stop_step,scale10m)
 }
 
 // Stable versioned run identity and bounded reads. Sources must not be modified concurrently.
@@ -1103,7 +1106,7 @@ fn library_pretrain_resume_every(source:&std::path::Path,output:&std::path::Path
     let epochs=fields.next().ok_or_else(||io::Error::other("Missing epochs"))?.parse::<usize>().map_err(io::Error::other)?;
     let dataset=library_read(&source.join("dataset.jrv"),16*1024*1024)?;
     let artifact=library_read(&source.join("tokenizer.jrv"),DIALOGUE_BUDGET)?;
-    run_library_pretrain(output,&dataset,&artifact,epochs,epochs,Some(source),checkpoint_every,None)
+    run_library_pretrain_scaled(output,&dataset,&artifact,epochs,epochs,Some(source),checkpoint_every,None,plan.split_whitespace().last()==Some("scale=10m"))
 }
 
 fn library_remove_partial(root:&std::path::Path,step:u64)->io::Result<()>{
