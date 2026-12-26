@@ -1922,6 +1922,7 @@ fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:
     let qa_base=eval(&trainer,&val_rows)?;
     let (primer_base,grammar_base)=replay(&trainer)?;
     let mut best=None;let mut best_val=qa_base;let mut best_epoch=0;
+    let mut best_exact=0usize;
     for epoch in 1..=epochs{
         // Separate answer-only updates from dense language replay: otherwise
         // long replay windows dominate token-weighted batch gradients.
@@ -1964,8 +1965,10 @@ fn reading_train(grammar_bundle:&std::path::Path,output:&std::path::Path,epochs:
         let val=eval(&trainer,&val_rows)?;
         let (p,g)=replay(&trainer)?;
         println!("reading epoch={epoch} updates={} validation_qa_loss={val:.6} primer_loss={p:.6} grammar_loss={g:.6}",trainer.steps());
-        if val<best_val && p<=primer_base+0.25 && g<=grammar_base+0.25{
-            best_val=val;best_epoch=epoch;
+        let exact=valid.iter().filter(|row|dialogue_answer(&tok,&trainer,&reading_prompt(**row)).is_ok_and(|s|s.trim()==row.answer)).count();
+        println!("Reading validation generation epoch={epoch} exact={exact}/{}",valid.len());
+        if val<qa_base && (exact>best_exact || (exact==best_exact && val<best_val)) && p<=primer_base+0.25 && g<=grammar_base+0.25{
+            best_exact=exact;best_val=val;best_epoch=epoch;
             best=Some(trainer.checkpoint_bytes(DIALOGUE_BUDGET).map_err(|e|io::Error::other(format!("{e:?}")))?);
         }
     }
