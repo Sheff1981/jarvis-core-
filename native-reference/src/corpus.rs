@@ -802,8 +802,10 @@ mod acquisition_manifest_tests{
         assert_eq!(std::fs::read_dir(&lineage_root).unwrap().count(),1);
         let lineage_path=store_acquisition_lineage(&lineage_root,&published,&originals_dir,1024).unwrap();
         assert_eq!(std::fs::read_to_string(&lineage_path).unwrap(),lineage);
+        assert!(verify_acquisition_lineage(&corpus,&corpus_meta,&lineage_path,&published,&originals_dir).unwrap());
         assert_eq!(store_acquisition_lineage(&lineage_root,&published,&originals_dir,1024).unwrap(),lineage_path);
         std::fs::write(&lineage_path,b"corrupt").unwrap();
+        assert!(verify_acquisition_lineage(&corpus,&corpus_meta,&lineage_path,&published,&originals_dir).is_err());
         assert!(store_acquisition_lineage(&lineage_root,&published,&originals_dir,1024).is_err());
         assert!(acquisition_lineage(&published,&originals_dir,1).is_err());
         assert!(audit_acquisition_library(&metadata_dir,&originals_dir,0).is_err());
@@ -1075,4 +1077,27 @@ pub fn import_acquisition_with_lineage(corpus:&mut DiskCorpus,corpus_metadata:&s
     if !registry.allows(&m.source.source){return Err(io::Error::other("Source not approved"));}
     store_acquisition_lineage(lineage_root,record,originals,corpus.max_document_bytes)?;
     import_acquisition_record(corpus,corpus_metadata,record,originals,registry,quality)
+}
+
+/// Verify a stored lineage proof against its original and exact corpus content.
+/// Case-insensitive deduplication can yield false membership for a variant;
+/// only exact normalized bytes are accepted here.
+pub fn verify_acquisition_lineage(corpus:&DiskCorpus,corpus_metadata:&std::path::Path,lineage_path:&std::path::Path,record:&std::path::Path,originals:&std::path::Path)->io::Result<bool>{
+    let expected=acquisition_lineage(record,originals,corpus.max_document_bytes)?;
+    let hash=crate::training::checkpoint::sha256(expected.as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>();
+    if lineage_path.file_name().and_then(|n|n.to_str())!=Some(format!("{hash}.lineage.tsv").as_str()) || !std::fs::symlink_metadata(lineage_path)?.is_file(){
+        return Err(io::Error::other("Invalid lineage identity"));
+    }
+    let mut stored=Vec::new();
+    std::fs::File::open(lineage_path)?.take(expected.len() as u64+1).read_to_end(&mut stored)?;
+    if stored!=expected.as_bytes(){return Err(io::Error::other("Lineage integrity mismatch"));}
+    audit_library(corpus,corpus_metadata)?;
+    let digest=expected.split('\t').nth(3).ok_or_else(||io::Error::other("Missing lineage digest"))?;
+    let mut found=false;
+    corpus.visit(|text|{
+        let hash=crate::training::checkpoint::sha256(text.as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>();
+        if hash==digest{found=true;}
+        Ok(())
+    })?;
+    Ok(found)
 }
