@@ -618,3 +618,50 @@ mod loader_tests{
         assert!(load_training_batches(&data[..],&tok,DatasetSplit::Train,128,2,2,3,|_|Ok(())).is_err());
     }
 }
+
+/// Reviewed source registry. Unknown sources and incomplete reviews fail closed.
+pub struct SourceRegistry {
+    approved:BTreeSet<String>,
+}
+impl SourceRegistry {
+    pub fn from_tsv(text:&str)->io::Result<Self>{
+        if text.len()>1024*1024{return Err(io::Error::other("Registry budget exceeded"));}
+        let mut lines=text.lines();
+        if lines.next()!=Some("id\turl\tlanguage_hint\tdiscipline_hint\tlicense_status\treview_status\tadmission"){
+            return Err(io::Error::other("Invalid registry header"));
+        }
+        let mut ids=BTreeSet::new();
+        let mut urls=BTreeSet::new();
+        let mut approved=BTreeSet::new();
+        for line in lines{
+            let f:Vec<_>=line.split('\t').collect();
+            if f.len()!=7 || f.iter().any(|v|v.is_empty() || v.trim()!=*v)
+                || !f[1].starts_with("https://") || !ids.insert(f[0]) || !urls.insert(f[1]){
+                return Err(io::Error::other("Invalid or duplicate source"));
+            }
+            match f[6]{
+                "DENY"=>{},
+                "ALLOW" if f[4]=="VERIFIED" && f[5]=="APPROVED"=>{approved.insert(f[1].to_owned());},
+                _=>return Err(io::Error::other("Invalid admission state")),
+            }
+        }
+        Ok(Self{approved})
+    }
+    pub fn allows(&self,source:&str)->bool{self.approved.contains(source)}
+}
+#[cfg(test)]
+mod registry_tests{
+    use super::*;
+    #[test] fn registry_default_deny(){
+        let registry=SourceRegistry::from_tsv(include_str!("../corpora/SOURCE_REGISTRY.tsv")).unwrap();
+        assert!(!registry.allows("https://rus-imperia.ru/"));
+        assert!(!registry.allows("https://unknown.example/"));
+        let header="id\turl\tlanguage_hint\tdiscipline_hint\tlicense_status\treview_status\tadmission\n";
+        let row="test\thttps://example.org/\tru\tscience\tVERIFIED\tAPPROVED\tALLOW\n";
+        let registry=SourceRegistry::from_tsv(&format!("{header}{row}")).unwrap();
+        assert!(registry.allows("https://example.org/"));
+        assert!(!registry.allows("https://example.org/other"));
+        assert!(SourceRegistry::from_tsv(&format!("{header}{row}{row}")).is_err());
+        assert!(SourceRegistry::from_tsv(&format!("{header}{}",row.replace("VERIFIED","UNVERIFIED"))).is_err());
+    }
+}
