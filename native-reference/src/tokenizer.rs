@@ -430,3 +430,150 @@ mod tests{
         assert!(matches!(t.decode(&[900],10),Err(Error::Shape)));
     }
 }
+
+
+/// Indexed BPE over distinct UTF-8 fragments with occurrence weights. Unlike
+/// the reference trainer, each merge revisits only fragments containing its
+/// selected pair. Fragment boundaries are never merged during vocabulary
+/// construction; ByteBpe inference remains a lossless byte encoder.
+#[derive(Clone,Copy,Debug)]
+pub struct IndexedBpeConfig{
+    pub target_vocab:usize,
+    pub min_frequency:u64,
+    pub max_unique_bytes:usize,
+    pub max_fragments:usize,
+    pub max_work:usize,
+}
+#[derive(Debug)]
+pub struct IndexedBpeTraining{
+    pub merges:Vec<(usize,usize)>,
+    pub unique_bytes:usize,
+    pub weighted_input_bytes:u64,
+    pub weighted_final_tokens:u64,
+    pub fragments:usize,
+    pub work_used:usize,
+    pub stop:BpeStop,
+}
+impl IndexedBpeTraining{
+    pub fn tokenizer(&self)->Result<ByteBpe,Error>{ByteBpe::new(&self.merges)}
+}
+pub fn train_indexed_bpe<'a>(
+    fragments:impl IntoIterator<Item=(&'a str,u64)>,
+    cfg:IndexedBpeConfig,
+    cancelled:&std::sync::atomic::AtomicBool,
+)->Result<IndexedBpeTraining,Error>{
+    use std::{collections::HashSet,sync::atomic::Ordering};
+    type Pair=(usize,usize);
+    #[derive(Default)]
+    struct Entry{count:u64,members:HashSet<usize>}
+    fn histogram(ids:&[usize])->HashMap<Pair,u64>{
+        let mut h=HashMap::new();
+        for p in ids.windows(2){*h.entry((p[0],p[1])).or_insert(0)+=1;}
+        h
+    }
+    fn add(index:&mut HashMap<Pair,Entry>,p:Pair,n:u64,weight:u64,i:usize)->Result<(),Error>{
+        let e=index.entry(p).or_default();
+        e.count=e.count.checked_add(n.checked_mul(weight).ok_or(Error::Budget)?).ok_or(Error::Budget)?;
+        e.members.insert(i);Ok(())
+    }
+    fn remove(index:&mut HashMap<Pair,Entry>,p:Pair,n:u64,weight:u64,i:usize)->Result<(),Error>{
+        let e=index.get_mut(&p).ok_or(Error::Shape)?;
+        if !e.members.remove(&i){return Err(Error::Shape);}
+        e.count=e.count.checked_sub(n.checked_mul(weight).ok_or(Error::Budget)?).ok_or(Error::Shape)?;
+        if e.count==0{index.remove(&p);}
+        Ok(())
+    }
+    if !(FIRST_MERGE..=MAX_VOCAB).contains(&cfg.target_vocab)||cfg.min_frequency==0{return Err(Error::Shape);}
+    let mut corpus=Vec::<(Vec<usize>,u64)>::new();
+    let mut unique_bytes=0usize;
+    let mut weighted_input_bytes=0u64;
+    let mut index=HashMap::<Pair,Entry>::new();
+    for (text,weight) in fragments{
+        if text.is_empty()||weight==0{continue;}
+        if text.len()>MAX_INPUT_BYTES||corpus.len()>=cfg.max_fragments{return Err(Error::Budget);}
+        unique_bytes=unique_bytes.checked_add(text.len()).ok_or(Error::Budget)?;
+        if unique_bytes>cfg.max_unique_bytes||unique_bytes>cfg.max_work{return Err(Error::Budget);}
+        weighted_input_bytes=weighted_input_bytes.checked_add((text.len() as u64).checked_mul(weight).ok_or(Error::Budget)?).ok_or(Error::Budget)?;
+        let ids:Vec<_>=text.bytes().map(usize::from).collect();
+        for (pair,n) in histogram(&ids){add(&mut index,pair,n,weight,corpus.len())?;}
+        corpus.push((ids,weight));
+    }
+    if corpus.is_empty(){return Err(Error::Shape);}
+    let mut heap:BinaryHeap<(u64,Reverse<Pair>)>=index.iter().map(|(&p,e)|(e.count,Reverse(p))).collect();
+    let mut merges=Vec::new();
+    let mut lengths=vec![1usize;256];lengths.resize(FIRST_MERGE,0);
+    let mut vocab_bytes=256usize;
+    let mut work_used=unique_bytes;
+    let mut weighted_final_tokens=weighted_input_bytes;
+    let stop=loop{
+        if cancelled.load(Ordering::Relaxed){break BpeStop::Cancelled;}
+        if FIRST_MERGE+merges.len()==cfg.target_vocab{break BpeStop::TargetVocab;}
+        let selected=loop{
+            let Some((count,Reverse(pair)))=heap.pop()else{break None;};
+            if count<cfg.min_frequency{break None;}
+            if index.get(&pair).map(|e|e.count)!=Some(count){continue;}
+            let len=lengths[pair.0]+lengths[pair.1];
+            if len>MAX_PIECE_BYTES||len>MAX_VOCAB_BYTES-vocab_bytes{continue;}
+            break Some(pair);
+        };
+        let Some(pair)=selected else{break BpeStop::NoEligiblePair;};
+        let affected:Vec<usize>=index[&pair].members.iter().copied().collect();
+        let round=affected.iter().try_fold(0usize,|sum,&i|sum.checked_add(corpus[i].0.len().checked_mul(3)?)).ok_or(Error::Budget)?;
+        if round>cfg.max_work-work_used{break BpeStop::WorkLimit;}
+        work_used+=round;
+        let id=FIRST_MERGE+merges.len();
+        let len=lengths[pair.0]+lengths[pair.1];lengths.push(len);vocab_bytes+=len;merges.push(pair);
+        let mut touched=HashSet::<Pair>::new();
+        for i in affected{
+            let (ids,weight)=&mut corpus[i];
+            for (p,n) in histogram(ids){remove(&mut index,p,n,*weight,i)?;touched.insert(p);}
+            let old=ids.len();let(mut read,mut write)=(0,0);
+            while read<old{
+                if read+1<old&&(ids[read],ids[read+1])==pair{ids[write]=id;read+=2;}
+                else{ids[write]=ids[read];read+=1;}
+                write+=1;
+            }
+            ids.truncate(write);
+            weighted_final_tokens=weighted_final_tokens.checked_sub(((old-write) as u64).checked_mul(*weight).ok_or(Error::Budget)?).ok_or(Error::Shape)?;
+            for (p,n) in histogram(ids){add(&mut index,p,n,*weight,i)?;touched.insert(p);}
+        }
+        // Rebuild occasionally to bound stale heap entries. Exact counts and
+        // lexicographic tie breaks make hash iteration order irrelevant.
+        if heap.len().saturating_add(touched.len())>index.len().saturating_mul(4).saturating_add(1024){
+            heap=index.iter().map(|(&p,e)|(e.count,Reverse(p))).collect();
+        }else{
+            for p in touched{if let Some(e)=index.get(&p){heap.push((e.count,Reverse(p)));}}
+        }
+    };
+    Ok(IndexedBpeTraining{merges,unique_bytes,weighted_input_bytes,weighted_final_tokens,fragments:corpus.len(),work_used,stop})
+}
+#[cfg(test)]
+mod indexed_bpe_tests{
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    fn config()->IndexedBpeConfig{IndexedBpeConfig{target_vocab:FIRST_MERGE+64,min_frequency:1,max_unique_bytes:10_000,max_fragments:100,max_work:1_000_000}}
+    #[test]fn indexed_matches_reference_weighted_and_ties(){
+        let cancel=AtomicBool::new(false);
+        let weighted=[("Привет",3),("абракадабра",2),("banana",1),("ba",1),("ab",1)];
+        let repeated:Vec<&str>=weighted.iter().flat_map(|&(s,n)|std::iter::repeat(s).take(n as usize)).collect();
+        let cfg=config();
+        let a=train_indexed_bpe(weighted,cfg,&cancel).unwrap();
+        let b=train_bpe(repeated.iter().copied(),BpeTrainConfig{target_vocab:cfg.target_vocab,min_frequency:1,max_corpus_bytes:10000,max_work:1000000},&cancel).unwrap();
+        assert_eq!(a.merges,b.merges);
+        assert_eq!(a.weighted_final_tokens,b.final_tokens as u64);
+        let reverse=train_indexed_bpe(weighted.into_iter().rev(),cfg,&cancel).unwrap();
+        assert_eq!(a.merges,reverse.merges);
+        let tok=a.tokenizer().unwrap();
+        let text="Привет, создатель! 🤖";
+        assert_eq!(tok.decode(&tok.encode(text,1000).unwrap(),1000).unwrap(),text);
+    }
+    #[test]fn indexed_work_and_bounds(){
+        let cfg=config();let c=AtomicBool::new(false);
+        let a=train_indexed_bpe([("aaaa",100)],IndexedBpeConfig{max_work:4,..cfg},&c).unwrap();
+        assert_eq!(a.stop,BpeStop::WorkLimit);assert!(a.merges.is_empty());
+        assert_eq!(a.weighted_input_bytes,400);
+        let b=train_indexed_bpe([("aaaa",100)],cfg,&AtomicBool::new(true)).unwrap();
+        assert_eq!(b.stop,BpeStop::Cancelled);
+        assert!(train_indexed_bpe([("abcd",1)],IndexedBpeConfig{max_unique_bytes:3,..cfg},&c).is_err());
+    }
+}
