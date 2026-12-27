@@ -7,6 +7,10 @@ on:
       - native-reference/src/backend.rs
       - native-reference/src/backward.rs
       - native-reference/src/training.rs
+      - native-reference/src/language.rs
+      - native-reference/src/transformer.rs
+      - native-reference/src/corpus.rs
+      - native-reference/src/tokenizer.rs
       - native-reference/tests/native_100m_update.rs
       - .github/workflows/native-100m-update.yml
   workflow_dispatch:
