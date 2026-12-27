@@ -97,7 +97,7 @@ fn run()->io::Result<()>{
     let a:Vec<_>=std::env::args().collect();
     if a.len()!=11{return Err(bad("usage: jarvis-dialogue-mass VOCAB REPLAY_TSV VALID_TSV TRAIN_FRAME VALID_FRAME STEPS CHECKPOINT_IN OUTPUT_DIR CURSOR EXPERIMENTAL_AUTHORIZATION"));}
     let steps:usize=a[6].parse().map_err(|_|bad("Invalid steps"))?;
-    if !(4..=64).contains(&steps)||steps%4!=0{return Err(bad("Steps must be a multiple of four, 4..64"));}
+    if !(4..=1024).contains(&steps)||steps%4!=0{return Err(bad("Steps must be a multiple of four, 4..1024"));}
     let allow=a[10]=="creator-authorized-experimental-training";
     if fs::metadata(&a[1])?.len()>16*1024*1024{return Err(bad("Vocabulary budget"));}
     let tok=ByteBpe::from_artifact(&fs::read(&a[1])?).map_err(model_error)?;
