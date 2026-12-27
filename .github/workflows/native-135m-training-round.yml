@@ -39,8 +39,8 @@ jobs:
           name: ${{ inputs.parent_artifact }}
           run-id: ${{ inputs.parent_run }}
           github-token: ${{ github.token }}
-        if: ${{ inputs.external_parent }}
           path: previous
+        if: ${{ inputs.external_parent }}
       - uses: actions/download-artifact@v4
         if: ${{ !inputs.external_parent }}
         with:
