@@ -91,6 +91,8 @@ fn main() -> io::Result<()> {
     let start_steps = model.steps();
     let mut train = rows(&[1,2,3,4,5,6], 0);
     train.extend(rows(&[1,2,3,4,5,6], 1));
+    train.extend(rows(&[1,2,3,4,5,6], 2));
+    train.extend(rows(&[31,42,56], 2));
     fn classify(numbers:&[i32], style:usize)->Vec<Row>{
         numbers.iter().map(|&n|{
             let q=if style==0{format!("Какой знак у числа {n}?")}else{format!("Определи знак числа {n}.")};
@@ -115,7 +117,7 @@ fn main() -> io::Result<()> {
     let baseline = score(&model, &tok, &valid, "baseline-validation")?;
     let mut best_score = baseline;
     let mut best = None;
-    let schedule = LearningRateSchedule{peak:0.0005,minimum:0.0005,warmup_steps:0,total_steps:1};
+    let schedule = LearningRateSchedule{peak:0.0002,minimum:0.0002,warmup_steps:0,total_steps:1};
     for epoch in 1..=12 {
         let mut order: Vec<usize> = (0..windows.len()).collect();
         let mut rng = 42u64 + epoch;
@@ -132,7 +134,7 @@ fn main() -> io::Result<()> {
             best_score = current;
             best = Some(model.checkpoint_bytes(B).map_err(err)?);
         }
-        if current.0 == valid.len() && epoch >= 3 { break; }
+        if current.0 == valid.len() && epoch >= 5 { break; }
     }
     let weights = best.ok_or_else(|| io::Error::other("No validation improvement"))?;
     drop(model);
