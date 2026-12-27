@@ -84,7 +84,7 @@ pub fn atomic_save(path:&std::path::Path, write:impl FnOnce(&mut std::fs::File)-
     Ok(())
 }
 pub fn save_initialized_file(path:&std::path::Path,reg:&Registry,budget:u64,seed:u64,policy:impl Fn(&str)->Init)->io::Result<()>{
-    atomic_save(path,|f|save_initialized(f,reg,budget,seed,policy))
+    atomic_save(path,|f|save_initialized(&mut io::BufWriter::new(f),reg,budget,seed,policy))
 }
 #[cfg(test)]
 mod persistence_tests{

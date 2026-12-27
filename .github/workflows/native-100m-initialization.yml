@@ -1,0 +1,50 @@
+name: Native 100M checkpoint initialization
+on:
+  push:
+    branches: [feature/native-model-init]
+    paths:
+      - native-reference/src/bin/jarvis-model.rs
+      - native-reference/src/checkpoint.rs
+      - native-reference/src/parameters.rs
+      - .github/workflows/native-100m-initialization.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  initialize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate layout and persistence
+        working-directory: native-reference
+        run: |
+          cargo test --release --lib hundred_million_layout
+          cargo test --release --lib checkpoint::
+          cargo test --release --bin jarvis-model
+      - name: Initialize and verify every parameter
+        working-directory: native-reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --bin jarvis-model
+          out="$RUNNER_TEMP/jarvis-100m-init"
+          mkdir "$out"
+          model="$out/model.jrvcp"
+          ./target/release/jarvis-model plan 100m 1 | tee "$out/plan.txt"
+          grep -q 'parameters=100682496 weight_bytes=402729984 ' "$out/plan.txt"
+          ./target/release/jarvis-model init 100m 1 "$model" 42 | tee "$out/init.txt"
+          ./target/release/jarvis-model verify 100m 1 "$model" | tee "$out/verify.txt"
+          test "$(stat -c %s "$model")" -ge 402729984
+          (
+            cd "$out"
+            sha256sum model.jrvcp > SHA256SUMS
+            printf 'state=initialized_untrained\nseed=42\nchunk_mib=1\ncode_sha=%s\n' "$GITHUB_SHA" > manifest.txt
+          )
+      - name: Publish verified untrained checkpoint
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-100m-initialized-untrained
+          path: ${{ runner.temp }}/jarvis-100m-init/
+          if-no-files-found: error
+          retention-days: 7
