@@ -75,8 +75,9 @@ fn run()->io::Result<()>{
     println!("VALIDATION_BEFORE loss={} accuracy={} tokens={}",before.0,before.1,before.2);
     let mut seen=0usize;
     for i in 0..steps{
-        // Spread the first pilot across the available topics, deterministic.
-        let w=&train[(i*train.len()/steps)%train.len()];
+        // Continue the deterministic corpus traversal across checkpoint resumes.
+        let index=((start_step as u128+i as u128)%train.len() as u128) as usize;
+        let w=&train[index];
         let r=t.step(&w.inputs,&w.targets,SCRATCH).map_err(model_error)?;
         seen+=r.metrics.supervised_tokens;
         println!("TRAIN step={} loss={} accuracy={} targets={} grad_norm={}",r.step,r.metrics.loss,r.metrics.accuracy,r.metrics.supervised_tokens,r.gradient_norm);
