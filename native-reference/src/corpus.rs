@@ -1101,3 +1101,108 @@ pub fn verify_acquisition_lineage(corpus:&DiskCorpus,corpus_metadata:&std::path:
     })?;
     Ok(found)
 }
+
+
+/// Assistant-only next-token supervision using exactly the generation role
+/// template. Each answer byte/token and assistant EOS is supervised once;
+/// system/user content and role markers are context, never targets.
+pub fn visit_dialogue_windows(
+    tok:&crate::tokenizer::ByteBpe,
+    system:&str,
+    turns:&[crate::generation::Turn<'_>],
+    max_document_tokens:usize,
+    context:usize,
+    mut emit:impl FnMut(TrainingWindow)->Result<(),crate::Error>,
+)->Result<usize,crate::Error>{
+    use crate::{Error,tokenizer::{BOS,EOS,SYSTEM,USER,ASSISTANT}};
+    if turns.is_empty() || context==0 || max_document_tokens<7 ||
+        turns.iter().any(|t|t.user.trim().is_empty() || t.assistant.trim().is_empty()){
+        return Err(Error::Shape);
+    }
+    let mut ids=Vec::new();
+    let mut supervised=Vec::new();
+    fn push(ids:&mut Vec<usize>,mask:&mut Vec<bool>,token:usize,learn:bool,limit:usize)->Result<(),Error>{
+        if ids.len()>=limit{return Err(Error::Budget);}
+        ids.try_reserve(1).map_err(|_|Error::Budget)?;
+        mask.try_reserve(1).map_err(|_|Error::Budget)?;
+        ids.push(token);mask.push(learn);Ok(())
+    }
+    push(&mut ids,&mut supervised,BOS,false,max_document_tokens)?;
+    let mut message=|role,text:&str,learn|->Result<(),Error>{
+        push(&mut ids,&mut supervised,role,false,max_document_tokens)?;
+        let remaining=max_document_tokens.checked_sub(ids.len()).ok_or(Error::Budget)?;
+        for id in tok.encode(text,remaining)?{
+            push(&mut ids,&mut supervised,id,learn,max_document_tokens)?;
+        }
+        push(&mut ids,&mut supervised,EOS,learn,max_document_tokens)
+    };
+    message(SYSTEM,system,false)?;
+    for turn in turns{
+        message(USER,turn.user,false)?;
+        message(ASSISTANT,turn.assistant,true)?;
+    }
+    // Sliding causal windows. For later windows reserve up to half of the
+    // context for preceding tokens, masking already-consumed target positions.
+    let mut first=1usize;
+    let mut count=0usize;
+    while first<ids.len(){
+        let start=(first-1).saturating_sub(context/2);
+        let end=start.saturating_add(context).min(ids.len()-1);
+        let mut targets=Vec::new();
+        targets.try_reserve_exact(end-start).map_err(|_|Error::Budget)?;
+        for pos in start+1..=end{
+            targets.push(if pos>=first && supervised[pos]{Some(ids[pos])}else{None});
+        }
+        if targets.iter().any(Option::is_some){
+            emit(TrainingWindow{inputs:ids[start..end].to_vec(),targets})?;
+            count+=1;
+        }
+        first=end+1;
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+mod dialogue_window_tests{
+    use super::*;
+    use crate::{generation::{Turn,dialogue_prompt},tokenizer::{ByteBpe,BOS,EOS,SYSTEM,USER,ASSISTANT},Error};
+    #[test] fn prompt_layout_and_assistant_mask(){
+        let tok=ByteBpe::new(&[]).unwrap();
+        let turns=[Turn{user:"Я",assistant:"Да"},Turn{user:"?",assistant:"!"}];
+        let mut wins=Vec::new();
+        visit_dialogue_windows(&tok,"S",&turns,100,100,|w|{wins.push(w);Ok(())}).unwrap();
+        assert_eq!(wins.len(),1);
+        let w=&wins[0];
+        let prompt=dialogue_prompt(&tok,"S",&turns[..1],"?",100).unwrap();
+        assert_eq!(&w.inputs[..prompt.len()],&prompt);
+        assert_eq!(&w.inputs[..4],&[BOS,SYSTEM,83,EOS]);
+        assert!(w.inputs.contains(&USER));assert!(w.inputs.contains(&ASSISTANT));
+        let got:Vec<_>=w.targets.iter().flatten().copied().collect();
+        let mut expected=tok.encode("Да",100).unwrap();
+        expected.extend([EOS,b'!' as usize,EOS]);
+        assert_eq!(got,expected);
+    }
+    #[test] fn every_answer_target_once_across_context_sizes(){
+        let tok=ByteBpe::new(&[]).unwrap();
+        let turns=[Turn{user:"Длинный вопрос",assistant:"Ответ"},Turn{user:"x",assistant:"abc"}];
+        let mut expected=tok.encode("Ответ",100).unwrap();
+        expected.push(EOS);expected.extend(tok.encode("abc",100).unwrap());expected.push(EOS);
+        for context in 1..=32{
+            let mut got=Vec::new();
+            visit_dialogue_windows(&tok,"",&turns,200,context,|w|{
+                assert!(!w.inputs.is_empty() && w.inputs.len()<=context);
+                assert_eq!(w.inputs.len(),w.targets.len());
+                got.extend(w.targets.into_iter().flatten());Ok(())
+            }).unwrap();
+            assert_eq!(got,expected,"context={context}");
+        }
+    }
+    #[test] fn invalid_or_over_budget_before_emission(){
+        let tok=ByteBpe::new(&[]).unwrap();
+        let good=[Turn{user:"question",assistant:"answer"}];
+        let bad=[Turn{user:"q",assistant:" "}];
+        assert_eq!(visit_dialogue_windows(&tok,"",&bad,100,8,|_|panic!("emitted")),Err(Error::Shape));
+        assert_eq!(visit_dialogue_windows(&tok,"",&good,7,8,|_|panic!("emitted")),Err(Error::Budget));
+        assert_eq!(visit_dialogue_windows(&tok,"",&good,100,0,|_|panic!("emitted")),Err(Error::Shape));
+    }
+}
