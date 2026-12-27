@@ -11,7 +11,7 @@ use jarvis_native_reference::{
 use std::{fs, io::{self, Read, Write}, path::Path, sync::atomic::AtomicBool};
 const B: usize = 768 * 1024 * 1024;
 type Row = (String, &'static str);
-fn err(e: Error) -> io::Error { io::Error::other(format!("{e:?}")) }
+fn err(e: impl std::fmt::Debug) -> io::Error { io::Error::other(format!("{e:?}")) }
 fn load(path: &Path) -> io::Result<(Vec<u8>, ByteBpe, FullModelTrainer)> {
     let mut data = Vec::new();
     fs::File::open(path)?.take(B as u64 + 1).read_to_end(&mut data)?;
