@@ -218,6 +218,16 @@ impl FullModelTrainer{
     pub fn config(&self)->ModelConfig{self.config}
     pub fn optimizer_config(&self)->AdamWConfig{self.optimizer_config}
 
+    /// Extend the context limit without resetting learned weights or AdamW moments.
+    /// Actual forward/backward allocations remain subject to caller budgets.
+    pub fn extend_context(&mut self, max_context:usize)->Result<(),Error>{
+        if max_context<self.config.max_context || max_context>2048{return Err(Error::Budget);}
+        let config=ModelConfig{max_context,..self.config};
+        with_parameters(config,&self.weights,|_|Ok(()))?;
+        self.config=config;
+        Ok(())
+    }
+
     /// Borrow the current trained model for inference without copying weights.
     pub fn with_model<R>(&self,f:impl FnOnce(&LanguageModel<'_>)->Result<R,Error>)->Result<R,Error>{
         with_parameters(self.config,&self.weights,f)
