@@ -1,0 +1,50 @@
+name: JARVIS Russian dialogue staging
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/native-model-init]
+    paths: ['.github/workflows/native-dialogue-staging.yml']
+permissions:
+  contents: read
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'huggingface_hub>=0.27,<2'
+      - name: Download public dataset snapshots
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from huggingface_hub import HfApi, snapshot_download
+          root = Path(os.environ["RUNNER_TEMP"]) / "dialogue-staging"
+          root.mkdir()
+          api = HfApi()
+          sources = ["d0rj/ru-instruct", "ZeroAgency/ru-instruct-conversation-v1"]
+          manifest = []
+          for source in sources:
+              try:
+                  info = api.dataset_info(source, files_metadata=True)
+                  files = [f for f in info.siblings if f.rfilename.endswith((".parquet", ".jsonl", ".json", ".csv", ".md"))]
+                  if not files or any(f.size is None for f in files) or sum(f.size for f in files) > 2_000_000_000:
+                      raise ValueError("Missing file metadata or source exceeds 2 GB staging budget")
+                  snapshot_download(repo_id=source, repo_type="dataset", revision=info.sha, local_dir=root/source, allow_patterns=[f.rfilename for f in files])
+                  manifest.append({"source":source,"revision":info.sha,"license":str(getattr(info.card_data,"license",None)),"bytes":sum(f.size for f in files),"status":"STAGED","training_approved":False})
+              except Exception as exc:
+                  manifest.append({"source":source,"status":"FAILED","error":str(exc),"training_approved":False})
+              (root/"manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2))
+          print(json.dumps(manifest,ensure_ascii=False))
+          if not all(x["status"]=="STAGED" for x in manifest):
+              raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jarvis-dialogue-staging
+          path: ${{ runner.temp }}/dialogue-staging
+          retention-days: 7
+          if-no-files-found: error
