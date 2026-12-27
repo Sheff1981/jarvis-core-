@@ -1,0 +1,51 @@
+name: JARVIS 10M sign lesson
+on:
+  push:
+    branches: [feature/native-model-init]
+    paths:
+      - native-reference/examples/sign_lesson.rs
+      - .github/workflows/native-sign-lesson.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  lesson:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile native Rust lesson
+        working-directory: native-reference
+        run: cargo build --release --example sign_lesson
+      - name: Retrieve existing ten-epoch model (pinned run)
+        uses: actions/download-artifact@v4
+        with:
+          name: jarvis-10m-russian-pilot
+          run-id: 51993551154
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/pilot
+      - name: Continue the original weights and run held-out exam
+        working-directory: native-reference
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/lesson-report"
+          test -f "$RUNNER_TEMP/pilot/COMPLETE"
+          test -f "$RUNNER_TEMP/pilot/epoch-0010.jrv"
+          cargo run --release --example sign_lesson -- "$RUNNER_TEMP/pilot/epoch-0010.jrv" "$RUNNER_TEMP/lesson-report/candidate.jrv" | tee "$RUNNER_TEMP/lesson-report/exam.txt"
+      - name: Upload candidate only after held-out gate and reload
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-sign-lesson-candidate
+          path: ${{ runner.temp }}/lesson-report/candidate.jrv
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload exam report even if lesson fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-sign-lesson-exam
+          path: ${{ runner.temp }}/lesson-report/exam.txt
+          if-no-files-found: warn
+          retention-days: 7
