@@ -22,7 +22,8 @@ const LIMIT: usize = 1 << 20;
 // Per-operation work and caller memory budgets remain independent.
 const PARAMETER_LIMIT: usize = 32 << 20;
 // 16-token reference CPU windows with a 32K vocabulary (402M multiply-adds).
-const DENSE_WORK_LIMIT: usize = 512 * LIMIT;
+// Allow a bounded 128-token, 32K-vocabulary projection on the 135M pilot.
+const DENSE_WORK_LIMIT: usize = 4096 * LIMIT;
 #[derive(Debug, PartialEq)]
 pub enum Error { Shape, Budget, NonFinite }
 #[derive(Debug, PartialEq)]
