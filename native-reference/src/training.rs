@@ -61,7 +61,7 @@ pub fn head_gradient(features:&Tensor,dlogits:&Tensor,budget:usize)->Result<Tens
     let (x,d)=(features.shape().dims(),dlogits.shape().dims());
     if x.len()!=2 || d.len()!=2 || x[0]!=d[0]{return Err(Error::Shape);}
     let shape=Shape::new(&[x[1],d[1]])?;
-    if shape.elements()>crate::LIMIT || shape.elements().checked_mul(x[0]).ok_or(Error::Budget)?>64*crate::LIMIT
+    if shape.elements()>crate::PARAMETER_LIMIT || shape.elements().checked_mul(x[0]).ok_or(Error::Budget)?>64*crate::LIMIT
         || shape.bytes(4)?>budget{return Err(Error::Budget);}
     let (xv,dv)=(f32_values(features)?,f32_values(dlogits)?);
     let mut out=Vec::new();
@@ -110,7 +110,7 @@ impl AdamW{
     pub fn new(shape:Shape,config:AdamWConfig,budget:usize)->Result<Self,Error>{
         config.validate()?;
         let n=shape.elements();
-        if n>crate::LIMIT || shape.bytes(16)?>budget{return Err(Error::Budget);}
+        if n>crate::PARAMETER_LIMIT || shape.bytes(16)?>budget{return Err(Error::Budget);}
         Ok(Self{config,shape,step:0,first:zeros(n)?,second:zeros(n)?})
     }
     pub fn steps(&self)->u64{self.step}
@@ -454,7 +454,7 @@ pub mod checkpoint {
                 for d in &mut dims[..rank]{*d=r.usize()?;}
                 let shape=Shape::new(&dims[..rank])?;let n=shape.elements();
                 let required=shape.bytes(20)?;
-                if n>crate::LIMIT || required>free{return Err(Error::Budget.into());}
+                if n>crate::PARAMETER_LIMIT || required>free{return Err(Error::Budget.into());}
                 if required>r.0.len(){return Err(CheckpointError::Invalid);}
                 free-=required;elements=elements.checked_add(n).ok_or(Error::Budget)?;
                 let (mut w,mut first,mut second)=(zeros::<f32>(n)?,zeros::<f64>(n)?,zeros::<f64>(n)?);

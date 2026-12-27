@@ -18,6 +18,8 @@ pub mod memory;
 pub mod training;
 pub mod backward;
 const LIMIT: usize = 1 << 20;
+// Dense parameter payload cap for the 100M decoder; operation work caps stay separate.
+const PARAMETER_LIMIT: usize = 8 << 20;
 #[derive(Debug, PartialEq)]
 pub enum Error { Shape, Budget, NonFinite }
 #[derive(Debug, PartialEq)]

@@ -1,0 +1,26 @@
+name: Native 100M first optimizer update
+on:
+  push:
+    branches: [feature/native-model-init]
+    paths:
+      - native-reference/src/lib.rs
+      - native-reference/src/backend.rs
+      - native-reference/src/backward.rs
+      - native-reference/src/training.rs
+      - native-reference/tests/native_100m_update.rs
+      - .github/workflows/native-100m-update.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native regression suite
+        working-directory: native-reference
+        run: cargo test --release --lib
+      - name: Full size forward backward and AdamW
+        working-directory: native-reference
+        run: cargo test --release --test native_100m_update -- --ignored --nocapture

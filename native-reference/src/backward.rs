@@ -175,7 +175,7 @@ pub fn embedding_backward(ids:&[usize],dy:&Tensor,vocab:usize,budget:usize)->Res
         return Err(Error::Shape);
     }
     let shape=Shape::new(&[vocab,d[1]])?;
-    if shape.elements()>crate::LIMIT{return Err(Error::Budget);}
+    if shape.elements()>crate::PARAMETER_LIMIT{return Err(Error::Budget);}
     let g=vals(dy)?;
     guard(budget,&[(shape.elements(),12)])?;
     let mut out=zeros(shape.elements())?;
