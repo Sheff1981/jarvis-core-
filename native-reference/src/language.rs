@@ -442,9 +442,10 @@ mod tests {
         for ids in [&[][..],&[3][..],&[0,1,2][..]] {
             assert!(matches!(m.logits(&CpuReference,ids,4096),Err(Error::Shape)));
         }
-        assert!(matches!(m.logits(&CpuReference,&[1,2],127),Err(Error::Budget)));
-        assert!(m.logits(&CpuReference,&[1,2],128).is_ok());
-        assert!(m.next_logits(&CpuReference,&[1,2],128).is_ok());
+        // Peak: input state (16), Q/K/V (48), attention output (16), scores (16).
+        assert!(matches!(m.logits(&CpuReference,&[1,2],95),Err(Error::Budget)));
+        assert!(m.logits(&CpuReference,&[1,2],96).is_ok());
+        assert!(m.next_logits(&CpuReference,&[1,2],96).is_ok());
     }
 
     #[test] fn invalid_model_contract() {
