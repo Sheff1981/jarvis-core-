@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use jarvis_native_reference::{parameters::{DecoderLayout,DType},memory_planner,checkpoint};
 use std::path::Path;
-const HELP:&str="jarvis-model plan <tiny|100m|billion> <chunk-MiB>\njarvis-model init <tiny|100m|billion> <chunk-MiB> <path> <seed>\njarvis-model verify <tiny|100m|billion> <chunk-MiB> <path>\njarvis-model library-source-check <registry.tsv> <source-url>\njarvis-model library-import <registry.tsv> <docs> <meta> <file> <source-url> <author> <license> <language> <discipline>\njarvis-model library-acquire <registry.tsv> <originals> <metadata> <file> <source-url> <document-url> <author> <license> <language> <discipline> <retrieved-unix-seconds>\njarvis-model library-acquisition-audit <originals> <metadata> <max-entries>\njarvis-model library-import-acquired <registry> <docs> <meta> <lineage> <record> <originals>";
+const HELP:&str="jarvis-model plan <tiny|100m|135m-ru|billion> <chunk-MiB>\njarvis-model init <tiny|100m|135m-ru|billion> <chunk-MiB> <path> <seed>\njarvis-model verify <tiny|100m|135m-ru|billion> <chunk-MiB> <path>\njarvis-model library-source-check <registry.tsv> <source-url>\njarvis-model library-import <registry.tsv> <docs> <meta> <file> <source-url> <author> <license> <language> <discipline>\njarvis-model library-acquire <registry.tsv> <originals> <metadata> <file> <source-url> <document-url> <author> <license> <language> <discipline> <retrieved-unix-seconds>\njarvis-model library-acquisition-audit <originals> <metadata> <max-entries>\njarvis-model library-import-acquired <registry> <docs> <meta> <lineage> <record> <originals>";
 fn run(args:&[String])->Result<(),String>{
     if args.len()==1 && args[0]=="--help"{println!("{HELP}");return Ok(());}
     if args.len()==3 && args[0]=="library-source-check"{
@@ -82,6 +82,7 @@ fn run(args:&[String])->Result<(),String>{
     let layout=match args[1].as_str(){
         "tiny"=>DecoderLayout{vocab:256,hidden:32,heads:4,layers:2,ff:64},
         "100m"=>DecoderLayout::PILOT_100M,
+        "135m-ru"=>DecoderLayout::PILOT_135M_RU,
         "billion"=>DecoderLayout::BILLION,
         _=>return Err("unknown profile".into()),
     };
@@ -173,6 +174,6 @@ mod tests{
         assert!(run(&audit).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
-    #[test]fn plans(){for profile in ["tiny","100m","billion"]{assert!(run(&args(&["plan",profile,"48"])).is_ok());}}
+    #[test]fn plans(){for profile in ["tiny","100m","135m-ru","billion"]{assert!(run(&args(&["plan",profile,"48"])).is_ok());}}
     #[test]fn rejects(){for s in [&["plan","tiny","0"][..],&["plan","bad","1"],&["init","tiny","1"],&["plan","tiny","65"]]{assert!(run(&args(s)).is_err());}}
 }

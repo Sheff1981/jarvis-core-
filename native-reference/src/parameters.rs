@@ -126,6 +126,8 @@ impl DecoderLayout {
     pub const PILOT_10M:Self=Self{vocab:512,hidden:384,heads:6,layers:6,ff:896};
     /// Russian-language 100M candidate; metadata only until runtime validation.
     pub const PILOT_100M:Self=Self{vocab:10240,hidden:768,heads:12,layers:12,ff:2048};
+    /// Expanded Russian dialogue candidate; keeps the 100M checkpoint layout intact.
+    pub const PILOT_135M_RU:Self=Self{vocab:32768,..Self::PILOT_100M};
     /// Persistent FP32 weights and two FP64 AdamW moments only.
     pub fn adamw_persistent_bytes(self)->Result<u64,RegistryError>{
         self.registry(DType::F32,u64::MAX)?.elements().checked_mul(20).ok_or(RegistryError::Overflow)
@@ -156,6 +158,15 @@ mod layout_tests{
         assert_eq!(c.adamw_persistent_bytes().unwrap(),2013649920);
         assert_eq!(r.iter().count(),111);
         assert!(matches!(c.registry(DType::F32,402729983),Err(RegistryError::Budget)));
+    }
+    #[test]fn expanded_russian_layout(){
+        let c=DecoderLayout::PILOT_135M_RU;
+        let r=c.registry(DType::F32,u64::MAX).unwrap();
+        assert_eq!(r.elements(),135285504);
+        assert_eq!(r.bytes(),541142016);
+        assert_eq!(c.adamw_persistent_bytes().unwrap(),2705710080);
+        assert_eq!(r.get("embedding").unwrap().shape,vec![32768,768]);
+        assert_eq!(r.get("head").unwrap().shape,vec![768,32768]);
     }
     #[test]fn billion(){
         let r=DecoderLayout::BILLION.registry(DType::F32,u64::MAX).unwrap();
