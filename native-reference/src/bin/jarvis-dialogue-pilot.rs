@@ -35,7 +35,7 @@ fn evaluate(t:&FullModelTrainer,windows:&[TrainingWindow])->io::Result<(f64,f64,
 }
 fn run()->io::Result<()>{
     let a:Vec<_>=std::env::args().collect();
-    if a.len()!=6 && a.len()!=7{return Err(bad("usage: jarvis-dialogue-pilot VOCAB TRAIN_TSV VALID_TSV STEPS OUTPUT [RESUME_CHECKPOINT]"));}
+    if !(6..=8).contains(&a.len()){return Err(bad("usage: jarvis-dialogue-pilot VOCAB TRAIN_TSV VALID_TSV STEPS OUTPUT [RESUME_CHECKPOINT [SUPPLEMENT_TSV]]"));}
     let steps:usize=a[4].parse().map_err(|_|bad("Invalid steps"))?;
     if !(1..=64).contains(&steps){return Err(bad("Pilot step limit 1..64"));}
     if fs::metadata(&a[1])?.len()>16*1024*1024{return Err(bad("Vocabulary budget"));}
@@ -43,6 +43,8 @@ fn run()->io::Result<()>{
     let layout=DecoderLayout::PILOT_135M_RU;
     if tok.vocab_size()!=layout.vocab as usize{return Err(bad("Tokenizer/model vocabulary mismatch"));}
     let train=read_windows(&tok,&a[2])?;let valid=read_windows(&tok,&a[3])?;
+    let supplement=a.get(7).map(|p|read_windows(&tok,p)).transpose()?;
+    if let Some(s)=&supplement{println!("SUPPLEMENT windows={} replay_ratio=3:1",s.len());}
     let mut t=if let Some(path)=a.get(6){
         FullModelTrainer::load_checkpoint(Path::new(path),STATE,STATE).map_err(|e|bad(&format!("Resume: {e:?}")))?
     }else{
@@ -74,14 +76,26 @@ fn run()->io::Result<()>{
     let before=evaluate(&t,&valid)?;
     println!("VALIDATION_BEFORE loss={} accuracy={} tokens={}",before.0,before.1,before.2);
     let mut seen=0usize;
+    let(mut replay_steps,mut supplement_steps)=(0usize,0usize);
     for i in 0..steps{
         // Continue the deterministic corpus traversal across checkpoint resumes.
-        let index=((start_step as u128+i as u128)%train.len() as u128) as usize;
-        let w=&train[index];
+        let use_supplement=supplement.is_some() && (i+1)%4==0;
+        let (w,source)=if use_supplement{
+            let s=supplement.as_ref().ok_or_else(||bad("Missing supplement"))?;
+            let index=((start_step as u128/4+supplement_steps as u128)%s.len() as u128) as usize;
+            supplement_steps+=1;
+            (&s[index],"supplement")
+        }else{
+            let index=((start_step as u128+replay_steps as u128)%train.len() as u128) as usize;
+            replay_steps+=1;
+            (&train[index],"dialogue_replay")
+        };
         let r=t.step(&w.inputs,&w.targets,SCRATCH).map_err(model_error)?;
         seen+=r.metrics.supervised_tokens;
+        println!("TRAIN_SOURCE step={} source={}",r.step,source);
         println!("TRAIN step={} loss={} accuracy={} targets={} grad_norm={}",r.step,r.metrics.loss,r.metrics.accuracy,r.metrics.supervised_tokens,r.gradient_norm);
     }
+    println!("REPLAY_COUNTS dialogue={} supplement={}",replay_steps,supplement_steps);
     let after=evaluate(&t,&valid)?;
     println!("VALIDATION_AFTER loss={} accuracy={} tokens={}",after.0,after.1,after.2);
     if t.steps()!=start_step+steps as u64||seen==0||!after.0.is_finite(){return Err(bad("Pilot failed"));}
