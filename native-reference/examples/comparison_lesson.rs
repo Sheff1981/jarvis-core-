@@ -107,10 +107,16 @@ fn main() -> io::Result<()> {
         let q=if style==0 {format!("Сравни {a} и {b}.")} else {format!("Первое число {a}, второе {b}. Как соотносятся?")};
         (q,if a>b {"Больше."} else if a<b {"Меньше."} else {"Равно."})
     }
-    for a in -4..=4 { for b in -4..=4 { train.push(compare(a,b,0)); } }
-    for (a,b) in [(-6,-5),(-5,-6),(5,6),(6,5),(0,-6),(-6,0),(6,0),(0,6),(6,6),(-6,-6),(0,0)] {train.push(compare(a,b,1));}
-    let valid=[(-7,-8),(-8,-7),(7,8),(8,7),(7,7),(-8,-8),(0,8),(8,0),(-7,0),(0,-7)].into_iter().map(|(a,b)|compare(a,b,0)).collect::<Vec<_>>();
-    let test=[(-11,-9),(-9,-11),(9,11),(11,9),(12,12),(-23,-23),(0,12),(12,0),(-23,0),(0,-23),(-12,23),(23,-12)].into_iter().map(|(a,b)|compare(a,b,1)).collect::<Vec<_>>();
+    // Balanced contrastive triples in both phrasings; reserve all exam pairs.
+    for style in 0..=1 {
+        for (a,b) in [(-6,-4),(-5,-2),(-3,-1),(1,3),(2,5),(4,6),(-6,0),(0,6),(-5,3),(-31,-42),(31,42),(-56,31)] {
+            train.push(compare(a,b,style));
+            train.push(compare(b,a,style));
+        }
+        for n in [-56,-42,-31,-6,-5,-3,-1,0,1,3,5,6] {train.push(compare(n,n,style));}
+    }
+    let valid=[(-7,-8),(-8,-7),(7,8),(8,7),(7,7),(-8,-8),(0,8),(8,0),(-7,0),(0,-7)].into_iter().flat_map(|(a,b)|[compare(a,b,0),compare(a,b,1)]).collect::<Vec<_>>();
+    let test=[(-14,-16),(-16,-14),(14,16),(16,14),(15,15),(-25,-25),(0,15),(15,0),(-25,0),(0,-25),(-15,25),(25,-15)].into_iter().map(|(a,b)|compare(a,b,1)).collect::<Vec<_>>();
     let mut retention=rows(&[9,11],1);
     retention.extend(rows(&[12,23],2));
     retention.extend(classify(&[-9,9,-11,11,-12,12,-23,23],1));
@@ -153,7 +159,7 @@ fn main() -> io::Result<()> {
     let after = score(&candidate, &tok, &test, "candidate-held-out")?;
     println!("UPDATES: {start_steps} -> {}; held-out exact: {}/{} -> {}/{}", candidate.steps(),before.0,test.len(),after.0,test.len());
     let retained_after=score(&candidate,&tok,&retention,"retention-after")?;
-    if best_score.0 < 9 || after.0 < 11 || after.0 <= before.0 || retained_after.0 != retention.len() {
+    if best_score.0 < 18 || after.0 < 11 || after.0 <= before.0 || retained_after.0 != retention.len() {
         return Err(io::Error::other("Lesson gate failed; source remains unchanged; no candidate published"));
     }
     let mut f = fs::OpenOptions::new().create_new(true).write(true).open(output)?;
@@ -164,7 +170,7 @@ fn main() -> io::Result<()> {
     f.sync_all()?;
     drop(f);
     let (_, restored_tok, restored) = load(output)?;
-    if restored.steps() != candidate.steps() || score(&restored,&restored_tok,&test,"restored-held-out")? != after {
+    if restored.steps() != candidate.steps() || score(&restored,&restored_tok,&test,"restored-held-out")? != after || score(&restored,&restored_tok,&retention,"restored-retention")? != retained_after {
         return Err(io::Error::other("Candidate reload mismatch"));
     }
     println!("PASS: narrow comparison and sign lesson only; not general Russian understanding");
