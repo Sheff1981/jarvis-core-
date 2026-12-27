@@ -95,8 +95,11 @@ fn run()->io::Result<()>{
     for line in fs::read_to_string(&a[3])?.lines().filter(|s|!s.trim().is_empty()).take(6){
         let (question,expected)=line.split_once('\t').ok_or_else(||bad("Exam TSV"))?;
         let mut answer=String::new();
+        let prompt=jarvis_native_reference::generation::dialogue_prompt(&tok,"",&[],question,CONTEXT).map_err(model_error)?;
+        let available=CONTEXT.checked_sub(prompt.len()).filter(|&n|n>0).ok_or_else(||bad("Exam prompt fills context"))?;
+        println!("EXAM_CONTEXT prompt_tokens={} available_output={}",prompt.len(),available);
         let result=restored.with_model(|m|stream_dialogue(m,&CpuReference,&tok,"",&[],question,
-            TextConfig{sampling:Sampling{temperature:0.,top_k:1,top_p:1.,seed:42},max_new_tokens:4,budget:SCRATCH,max_output_bytes:4096},
+            TextConfig{sampling:Sampling{temperature:0.,top_k:1,top_p:1.,seed:42},max_new_tokens:available.min(4),budget:SCRATCH,max_output_bytes:4096},
             &std::sync::atomic::AtomicBool::new(false),|s|{answer.push_str(s);Ok(())}));
         let pass=result.is_ok()&&answer.trim()==expected.trim();
         tested+=1;exact+=usize::from(pass);
