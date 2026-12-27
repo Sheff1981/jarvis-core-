@@ -1,0 +1,89 @@
+name: JARVIS 135M streaming corpus training
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/native-model-init]
+    paths: ['.github/workflows/native-135m-mass-resume.yml']
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: jarvis-135m-mass-training
+  cancel-in-progress: false
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test native streaming cursor and dialogue masking
+        run: |
+          cargo test --manifest-path native-reference/Cargo.toml --bin jarvis-dialogue-mass
+          cargo test --manifest-path native-reference/Cargo.toml --lib dialogue_window_tests
+          cargo build --release --manifest-path native-reference/Cargo.toml --bin jarvis-dialogue-mass
+      - uses: actions/download-artifact@v4
+        with:
+          name: jarvis-135m-dialogue-resumed-208
+          run-id: 52170038896
+          github-token: ${{ github.token }}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: jarvis-dialogue-mass-normalized-v1
+          run-id: 52174443424
+          github-token: ${{ github.token }}
+          path: normalized
+      - name: Verify and frame complete corpus splits
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd previous && sha256sum -c SHA256SUMS)
+          python - <<'PY'
+          import json, pathlib
+          m=json.loads(pathlib.Path("normalized/manifest.json").read_text())
+          assert m["counts"]["input"]==502063
+          assert m["counts"]["train"]==460265 and m["counts"]["validation"]==9630 and m["counts"]["test"]==9489
+          PY
+          python tools/dialogue_frame.py normalized train train.jrvdlg
+          python tools/dialogue_frame.py normalized validation validation.jrvdlg
+          mkdir result
+          printf '208 9 0\n' > previous/cursor.txt
+          sha256sum train.jrvdlg validation.jrvdlg > result/FRAME_SHA256SUMS
+          cp normalized/manifest.json result/dataset-manifest.json
+          sha256sum result/dataset-manifest.json > result/DATASET_SHA256SUMS
+      - name: Resume optimizer and train on real corpus windows
+        id: training
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --release --manifest-path native-reference/Cargo.toml --bin jarvis-dialogue-mass -- previous/vocab.jrvbpe native-reference/corpora/dialogue-ru-v2/train.tsv native-reference/corpora/dialogue-ru-v2/validation.tsv train.jrvdlg validation.jrvdlg 32 previous/trainer.jrvt result previous/cursor.txt creator-authorized-experimental-training | tee result/training.txt
+          grep -Fq 'PASS resumed_checkpoint steps=240 parameters=135285504' result/training.txt
+          grep -Fq 'MASS_COUNTS replay_updates=8 corpus_updates=24' result/training.txt
+          grep -Fq 'EXAM_RESULT ' result/training.txt
+          cp previous/vocab.jrvbpe result/
+          (cd result && sha256sum trainer.jrvt vocab.jrvbpe cursor.txt dataset-manifest.json FRAME_SHA256SUMS > SHA256SUMS)
+          printf 'state=experimental_candidate\nparent_run=52170038896\ncorpus_run=52174443424\nsteps=240\nreplay_ratio=1:3\nexternal_staging_weights_trained=true\ncode_sha=%s\n' "$GITHUB_SHA" > result/manifest.txt
+      - name: Gate retention against original validation
+        run: |
+          python - <<'PY'
+          import re, pathlib, math
+          s=pathlib.Path('result/training.txt').read_text()
+          def metrics(label):
+              m=re.search(r'^'+label+r' loss=([^ ]+) accuracy=([^ ]+) tokens=(\d+)',s,re.M)
+              assert m, label
+              return float(m[1]),float(m[2]),int(m[3])
+          b,a=metrics('VALIDATION_BEFORE'),metrics('VALIDATION_AFTER')
+          x,y=metrics('CORPUS_VALIDATION_BEFORE'),metrics('CORPUS_VALIDATION_AFTER')
+          passed=b[2]==a[2] and x[2]==y[2] and all(math.isfinite(z) for z in (*b,*a,*x,*y)) and a[0]<=b[0]*1.05 and a[1]>=b[1]
+          pathlib.Path('result/retention.txt').write_text('retention='+('PASS' if passed else 'FAIL')+'\n')
+          print('RETENTION',b,a,passed,'EXTERNAL',x,y)
+          assert passed, 'Candidate rejected: prior validation regressed'
+          PY
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.training.outcome == 'success' }}
+        with:
+          name: jarvis-135m-mass-candidate-240
+          path: result
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 1
