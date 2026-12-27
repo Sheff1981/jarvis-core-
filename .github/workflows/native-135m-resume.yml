@@ -38,14 +38,7 @@ jobs:
           import re, pathlib, math
           s=pathlib.Path('result/training.txt').read_text()
           def metrics(label):
-              m=re.search(r'^'+label+r' loss=([^ ]+) accuracy=([^ ]+) tokens=(\d+)
-        with:
-          name: jarvis-135m-dialogue-resumed-208
-          path: result
-          retention-days: 7
-          if-no-files-found: error
-          compression-level: 1
-,s,re.M)
+              m=re.search(r'^'+label+r' loss=([^ ]+) accuracy=([^ ]+) tokens=(\d+)'+chr(36),s,re.M)
               assert m, label
               return float(m[1]),float(m[2]),int(m[3])
           b,a=metrics('VALIDATION_BEFORE'),metrics('VALIDATION_AFTER')
