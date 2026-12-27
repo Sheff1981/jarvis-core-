@@ -124,6 +124,8 @@ impl DecoderLayout {
     /// Experimental scale ladder with fixed vocabulary for controlled comparisons.
     pub const PILOT_1M:Self=Self{vocab:512,hidden:128,heads:4,layers:4,ff:384};
     pub const PILOT_10M:Self=Self{vocab:512,hidden:384,heads:6,layers:6,ff:896};
+    /// Russian-language 100M candidate; metadata only until runtime validation.
+    pub const PILOT_100M:Self=Self{vocab:10240,hidden:768,heads:12,layers:12,ff:2048};
     /// Persistent FP32 weights and two FP64 AdamW moments only.
     pub fn adamw_persistent_bytes(self)->Result<u64,RegistryError>{
         self.registry(DType::F32,u64::MAX)?.elements().checked_mul(20).ok_or(RegistryError::Overflow)
@@ -145,6 +147,15 @@ mod layout_tests{
             assert!((min..=max).contains(&r.elements()),"{}",r.elements());
             assert_eq!(layout.adamw_persistent_bytes().unwrap(),r.elements()*20);
         }
+    }
+    #[test]fn hundred_million_layout(){
+        let c=DecoderLayout::PILOT_100M;
+        let r=c.registry(DType::F32,u64::MAX).unwrap();
+        assert_eq!(r.elements(),100682496);
+        assert_eq!(r.bytes(),402729984);
+        assert_eq!(c.adamw_persistent_bytes().unwrap(),2013649920);
+        assert_eq!(r.iter().count(),111);
+        assert!(matches!(c.registry(DType::F32,402729983),Err(RegistryError::Budget)));
     }
     #[test]fn billion(){
         let r=DecoderLayout::BILLION.registry(DType::F32,u64::MAX).unwrap();
