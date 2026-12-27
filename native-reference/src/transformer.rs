@@ -216,8 +216,9 @@ mod tests {
         let x=t(&[2,2], &[1.,2.,3.,4.]); let s=t(&[2], &[1.,1.]);
         let id=t(&[2,2], &[1.,0.,0.,1.]); let up=t(&[2,3], &[0.;6]); let down=t(&[3,2], &[0.;6]);
         let w=BlockWeights { gate:&up, up:&up, down:&down, ..weights(&s,&id,&id) };
-        assert!(matches!(w.forward(&CpuReference,cfg(),&x,0,143),Err(Error::Budget)));
-        let y=w.forward(&CpuReference,cfg(),&x,0,144).unwrap();
+        // Peak: residual (16) plus gate, up and activation (24 each).
+        assert!(matches!(w.forward(&CpuReference,cfg(),&x,0,87),Err(Error::Budget)));
+        let y=w.forward(&CpuReference,cfg(),&x,0,88).unwrap();
         assert_eq!(y.shape(),x.shape());
     }
     #[test] fn validation() {
