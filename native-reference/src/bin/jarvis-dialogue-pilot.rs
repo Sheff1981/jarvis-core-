@@ -8,7 +8,7 @@ use jarvis_native_reference::{
 };
 const STATE:usize=3*1024*1024*1024;
 const SCRATCH:usize=4*1024*1024*1024;
-const CONTEXT:usize=16;
+const CONTEXT:usize=128;
 fn bad(s:&str)->io::Error{io::Error::other(s)}
 fn model_error(e:jarvis_native_reference::Error)->io::Error{bad(&format!("{e:?}"))}
 fn read_windows(tok:&ByteBpe,path:&str)->io::Result<Vec<TrainingWindow>>{
@@ -65,7 +65,8 @@ fn run()->io::Result<()>{
     FullModelTrainer::new(ModelConfig{block:BlockConfig{heads:12,epsilon:1e-5},max_context:CONTEXT},weights,
         AdamWConfig{learning_rate:0.00005,beta1:0.9,beta2:0.999,epsilon:1e-8,weight_decay:0.,clip_norm:Some(1.)},STATE).map_err(model_error)?
     };
-    if t.parameter_count()!=135285504||t.config().max_context!=CONTEXT{return Err(bad("Resume architecture mismatch"));}
+    if t.parameter_count()!=135285504||t.config().max_context>CONTEXT{return Err(bad("Resume architecture mismatch"));}
+    t.extend_context(CONTEXT).map_err(model_error)?;
     t.with_model(|m|if m.vocab_size()==tok.vocab_size(){Ok(())}else{Err(jarvis_native_reference::Error::Shape)}).map_err(model_error)?;
     let start_step=t.steps();
     println!("RESUME_FROM steps={}",start_step);
@@ -99,7 +100,7 @@ fn run()->io::Result<()>{
         let available=CONTEXT.checked_sub(prompt.len()).filter(|&n|n>0).ok_or_else(||bad("Exam prompt fills context"))?;
         println!("EXAM_CONTEXT prompt_tokens={} available_output={}",prompt.len(),available);
         let result=restored.with_model(|m|stream_dialogue(m,&CpuReference,&tok,"",&[],question,
-            TextConfig{sampling:Sampling{temperature:0.,top_k:1,top_p:1.,seed:42},max_new_tokens:available.min(4),budget:SCRATCH,max_output_bytes:4096},
+            TextConfig{sampling:Sampling{temperature:0.,top_k:1,top_p:1.,seed:42},max_new_tokens:available.min(64),budget:SCRATCH,max_output_bytes:4096},
             &std::sync::atomic::AtomicBool::new(false),|s|{answer.push_str(s);Ok(())}));
         let pass=result.is_ok()&&answer.trim()==expected.trim();
         tested+=1;exact+=usize::from(pass);
