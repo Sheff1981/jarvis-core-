@@ -21,7 +21,7 @@ fn guard(budget:usize,parts:&[(usize,usize)])->Result<(),Error>{
     if size>budget{return Err(Error::Budget);}Ok(())
 }
 fn work(n:usize,m:usize,k:usize)->Result<(),Error>{
-    if n.checked_mul(m).and_then(|v|v.checked_mul(k)).ok_or(Error::Budget)?>64*crate::LIMIT{
+    if n.checked_mul(m).and_then(|v|v.checked_mul(k)).ok_or(Error::Budget)?>crate::DENSE_WORK_LIMIT{
         return Err(Error::Budget);
     }Ok(())
 }

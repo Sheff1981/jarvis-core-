@@ -61,7 +61,7 @@ pub fn head_gradient(features:&Tensor,dlogits:&Tensor,budget:usize)->Result<Tens
     let (x,d)=(features.shape().dims(),dlogits.shape().dims());
     if x.len()!=2 || d.len()!=2 || x[0]!=d[0]{return Err(Error::Shape);}
     let shape=Shape::new(&[x[1],d[1]])?;
-    if shape.elements()>crate::PARAMETER_LIMIT || shape.elements().checked_mul(x[0]).ok_or(Error::Budget)?>64*crate::LIMIT
+    if shape.elements()>crate::PARAMETER_LIMIT || shape.elements().checked_mul(x[0]).ok_or(Error::Budget)?>crate::DENSE_WORK_LIMIT
         || shape.bytes(4)?>budget{return Err(Error::Budget);}
     let (xv,dv)=(f32_values(features)?,f32_values(dlogits)?);
     let mut out=Vec::new();

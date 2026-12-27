@@ -160,7 +160,7 @@ impl Backend for CpuReference {
         let shape=Shape::new(&[ad[0],bd[1]])?;
         let (m,k,n)=(ad[0],ad[1],bd[1]);
         let work=m.checked_mul(k).and_then(|v|v.checked_mul(n)).ok_or(Error::Budget)?;
-        if work>64*crate::LIMIT || shape.elements()>crate::PARAMETER_LIMIT || shape.bytes(4)?>budget{return Err(Error::Budget);}
+        if work>crate::DENSE_WORK_LIMIT || shape.elements()>crate::PARAMETER_LIMIT || shape.bytes(4)?>budget{return Err(Error::Budget);}
         let (av,bv)=(fp32(a)?,fp32(b)?);
         if av.len()>crate::PARAMETER_LIMIT || bv.len()>crate::PARAMETER_LIMIT{return Err(Error::Budget);}
         // Borrow input weights; allocate only the result, preserving accumulation order.

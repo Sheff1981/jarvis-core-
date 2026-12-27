@@ -1,0 +1,45 @@
+name: JARVIS 135M real dialogue training pilot
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/native-model-init]
+    paths:
+      - native-reference/src/bin/jarvis-dialogue-pilot.rs
+      - .github/workflows/native-135m-dialogue-pilot.yml
+permissions:
+  actions: read
+  contents: read
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Await verified 32K vocabulary candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: timeout 2700 gh run watch 52144711696 --exit-status --interval 20
+      - uses: actions/download-artifact@v4
+        with:
+          name: jarvis-ru-vocab32k-candidate
+          run-id: 52144711696
+          github-token: ${{ github.token }}
+          path: vocabulary
+      - name: Train full 135M model on original repository lessons
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p result
+          cargo test --release --manifest-path native-reference/Cargo.toml --lib
+          cargo run --release --manifest-path native-reference/Cargo.toml --bin jarvis-dialogue-pilot -- vocabulary/vocab.jrvbpe native-reference/corpora/dialogue-ru-v2/train.tsv native-reference/corpora/dialogue-ru-v2/validation.tsv 16 result/trainer.jrvt | tee result/training.txt
+          cp vocabulary/vocab.jrvbpe result/
+          (cd result && sha256sum trainer.jrvt vocab.jrvbpe > SHA256SUMS)
+          printf 'state=experimental_trained_pilot\ncorpus=original_repository_dialogue_ru_v2\nexternal_staging_weights_trained=false\ncode_sha=%s\n' "$GITHUB_SHA" > result/manifest.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-135m-dialogue-pilot
+          path: result
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 1

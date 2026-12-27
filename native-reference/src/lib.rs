@@ -21,6 +21,8 @@ const LIMIT: usize = 1 << 20;
 // Dense tensor cap accommodates the 32K vocabulary embedding and output head.
 // Per-operation work and caller memory budgets remain independent.
 const PARAMETER_LIMIT: usize = 32 << 20;
+// 16-token reference CPU windows with a 32K vocabulary (402M multiply-adds).
+const DENSE_WORK_LIMIT: usize = 512 * LIMIT;
 #[derive(Debug, PartialEq)]
 pub enum Error { Shape, Budget, NonFinite }
 #[derive(Debug, PartialEq)]
