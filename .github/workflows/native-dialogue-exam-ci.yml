@@ -1,0 +1,29 @@
+name: Native dialogue exam CI
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/native-model-init]
+    paths:
+      - '.github/workflows/native-dialogue-exam-ci.yml'
+      - 'native-reference/src/**'
+      - 'native-reference/Cargo.toml'
+permissions:
+  contents: read
+jobs:
+  exam-ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile examiner
+        run: cargo check --manifest-path native-reference/Cargo.toml --bin jarvis-dialogue-exam
+      - name: Run native tests
+        run: cargo test --manifest-path native-reference/Cargo.toml --lib
+      - name: Build examiner
+        run: cargo build --release --manifest-path native-reference/Cargo.toml --bin jarvis-dialogue-exam
+      - name: Reject missing arguments
+        run: |
+          if native-reference/target/release/jarvis-dialogue-exam > exam-cli.log 2>&1; then
+            exit 1
+          fi
+          grep -F 'usage: jarvis-dialogue-exam' exam-cli.log
