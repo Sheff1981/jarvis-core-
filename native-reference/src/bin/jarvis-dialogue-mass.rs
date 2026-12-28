@@ -124,8 +124,8 @@ fn run()->io::Result<()>{
     println!("CORPUS_VALIDATION_BEFORE loss={} accuracy={} tokens={} windows={}",ext_before.0,ext_before.1,ext_before.2,external_valid.len());
     let(mut old_steps,mut new_steps,mut all_targets,mut mass_targets,mut all_input)=(0usize,0usize,0usize,0usize,0usize);
     for i in 0..steps{
-        let (w,source)=if i%4==0{
-            let index=((start_step as u128/4+old_steps as u128)%train.len() as u128) as usize;
+        let (w,source)=if i%2==0{
+            let index=((start_step as u128/2+old_steps as u128)%train.len() as u128) as usize;
             old_steps+=1;(&train[index],"replay")
         }else{
             // The owned window outlives this iteration and does not retain previous batches.
