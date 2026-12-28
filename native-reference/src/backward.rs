@@ -227,6 +227,37 @@ mod tests{
             }}
         }
     }
+    #[test]
+    #[ignore = "release performance measurement"]
+    fn matmul_backward_benchmark(){
+        use std::{hint::black_box,time::Instant};
+        let budget=64*1024*1024;
+        for (m,k,n) in [(128,768,768),(128,768,2048)]{
+            let make=|rows,cols| Tensor::from_f32(Shape::new(&[rows,cols]).unwrap(),
+                (0..rows*cols).map(|i|((i%97) as f32-48.0)/49.0).collect(),budget).unwrap();
+            let (a,b,g)=(make(m,k),make(k,n),make(m,n));
+            let (av,bv,gv)=(vals(&a).unwrap(),vals(&b).unwrap(),vals(&g).unwrap());
+            let scalar=||{
+                let da:Vec<f32>=(0..m).flat_map(|i|(0..k).map(move |p|
+                    (0..n).map(|j|gv[i*n+j] as f64*bv[p*n+j] as f64).sum::<f64>() as f32)).collect();
+                let db:Vec<f32>=(0..k).flat_map(|p|(0..n).map(move |j|
+                    (0..m).map(|i|av[i*k+p] as f64*gv[i*n+j] as f64).sum::<f64>() as f32)).collect();
+                (da,db)
+            };
+            let reference=scalar();
+            let actual=matmul_backward(&a,&b,&g,budget).unwrap();
+            for (expected,observed) in [(&reference.0,&actual.first),(&reference.1,&actual.second)]{
+                assert!(expected.iter().zip(vals(observed).unwrap()).all(|(x,y)|x.to_bits()==y.to_bits()));
+            }
+            let mut old=Vec::new();let mut new=Vec::new();
+            for _ in 0..3{
+                let start=Instant::now();black_box(scalar());old.push(start.elapsed().as_secs_f64());
+                let start=Instant::now();black_box(matmul_backward(&a,&b,&g,budget).unwrap());new.push(start.elapsed().as_secs_f64());
+            }
+            old.sort_by(f64::total_cmp);new.sort_by(f64::total_cmp);
+            println!("BACKWARD_BENCH m={m} k={k} n={n} scalar_s={} tiled_s={} speedup={} exact=true",old[1],new[1],old[1]/new[1]);
+        }
+    }
     #[test] fn matmul_finite_difference(){
         let a=t(&[2,3],&[0.2,-0.4,0.7,0.1,0.3,-0.2]);
         let b=t(&[3,2],&[0.5,-0.2,0.8,0.3,-0.7,0.1]);
