@@ -15,6 +15,7 @@ import subprocess
 
 from continual_retention import EXAM_TOTAL, MINIMUM_ACCEPTED_STEP, load_baseline, parse_exam
 
+BROAD = ((40, 20, 0.015625), (20, 20, 0.00390625), (20, 20, 0.0009765625))
 POLICIES = ((16, 4, 0.125), (8, 4, 0.0625), (4, 4, 0.03125), (4, 2, 0.015625))
 PARAMETERS = 135285504
 
@@ -40,7 +41,19 @@ def gate(text, start, updates, period, anchor=None, baseline=None):
     one(text, rf"^PASS resumed_checkpoint steps={end} parameters={PARAMETERS}$")
     replay, corpus, frames, targets, mass, inputs = map(int, one(
         text, r"^MASS_COUNTS replay_updates=(\d+) corpus_updates=(\d+) frames_touched=(\d+) supervised_targets=(\d+) corpus_targets=(\d+) input_tokens=(\d+)$"))
-    if replay != updates - updates // period or corpus != updates // period or not (frames > 0 and 0 < mass <= targets <= inputs):
+    history = {}
+    if period == 20:
+        count, tokens, offset, index, completed = map(int, one(
+            text, r"^HISTORY updates=(\d+) targets=(\d+) cursor=(\d+):(\d+) completed_frames=(\d+)$"))
+        if (updates % 20 or count != updates // 4 or replay != updates // 20
+                or corpus != updates * 14 // 20 or offset < 9 or not 0 < tokens < targets - mass
+                or not 0 <= completed <= frames <= corpus or frames - completed > 1):
+            raise ValueError("Invalid history accounting")
+        history = dict(history_cursor=f"{offset}:{index}", history_updates=count,
+                       history_targets=tokens, completed_frames=completed)
+    elif replay != updates - updates // period or corpus != updates // period:
+        raise ValueError("Training counters do not match policy")
+    if not (frames > 0 and 0 < mass <= targets <= inputs):
         raise ValueError("Training counters do not match policy")
     old_before, old_after = (metrics(text, f"VALIDATION_{x}") for x in ("BEFORE", "AFTER"))
     new_before, new_after = (metrics(text, f"CORPUS_VALIDATION_{x}") for x in ("BEFORE", "AFTER"))
@@ -73,7 +86,8 @@ def gate(text, start, updates, period, anchor=None, baseline=None):
     info = {"passed": not reasons, "reasons": reasons, "anchor": anchor, "old_before": old_before, "old_after": old_after,
             "corpus_before": new_before, "corpus_after": new_after, "exam_before": score_before,
             "exam_after": score_after, "exam_total": total, "replay_updates": replay, "corpus_updates": corpus,
-            "replay_targets": targets - mass, "corpus_targets": mass}
+            "replay_targets": targets - mass - history.get("history_targets", 0), "corpus_targets": mass,
+            "input_tokens": inputs, "supervised_targets": targets, **history}
     if baseline is not None:
         if baseline.start != start:
             raise ValueError("Ledger belongs to another checkpoint")
@@ -159,10 +173,11 @@ def resolve(repo, current_run, output):
 def recover(start, updates, attempt_fn, diagnostics, anchor=None, baseline=None):
     """The callback must load the same original parent for every attempt."""
     diagnostics.mkdir()
-    if updates != 16:
+    if updates not in (16, 40):
         raise ValueError("Invalid adaptive round budget")
-    for attempt, (size, period, scale) in enumerate(POLICIES, 1):
-        print(f"RECOVERY_ATTEMPT {attempt}/{len(POLICIES)} updates={size} period={period} scale={scale}", flush=True)
+    policies = BROAD if updates == 40 else POLICIES
+    for attempt, (size, period, scale) in enumerate(policies, 1):
+        print(f"RECOVERY_ATTEMPT {attempt}/{len(policies)} updates={size} period={period} scale={scale}", flush=True)
         output, log = attempt_fn(attempt, size, period, scale)
         info = gate(log, start, size, period, anchor, baseline)
         info.update(attempt=attempt, updates=size, end_step=start+size, replay_period=period, lr_scale=scale)
@@ -175,7 +190,7 @@ def recover(start, updates, attempt_fn, diagnostics, anchor=None, baseline=None)
 
 
 def train(start, updates, parent_run, parent_artifact):
-    if updates != 16 or start < MINIMUM_ACCEPTED_STEP or parent_artifact != f"jarvis-135m-mass-candidate-{start}":
+    if updates not in (16, 40) or start < MINIMUM_ACCEPTED_STEP or parent_artifact != f"jarvis-135m-mass-candidate-{start}":
         raise ValueError("Invalid training round")
     parent = Path("previous")
     if Path("result").exists() or Path("diagnostics").exists():
@@ -195,12 +210,16 @@ def train(start, updates, parent_run, parent_artifact):
         stream.write(baseline.replay)
     print(f"CONTINUAL_BASELINE step={start} mastered={len(baseline.mastered)} exam_total={EXAM_TOTAL} replay_cursor={baseline.cursor}", flush=True)
 
+    history = parent_report.get("history_cursor", "9:0")
+    if parent_report.get("replay_period") == 20 and "history_cursor" not in parent_report:
+        raise ValueError("Missing accepted history cursor")
+
     def attempt_fn(attempt, size, period, scale):
         subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=parent, check=True)
         candidate = Path(f"attempt-{attempt}")
         candidate.mkdir()
         log_path = diagnostics / f"attempt-{attempt}.log"
-        env = dict(os.environ, JARVIS_REPLAY_PERIOD=str(period), JARVIS_LR_SCALE=str(scale),
+        env = dict(os.environ, JARVIS_HISTORY=history, JARVIS_REPLAY_PERIOD=str(period), JARVIS_LR_SCALE=str(scale),
                    JARVIS_EXAM_LIMIT=str(EXAM_TOTAL), JARVIS_REPLAY_CURSOR=str(baseline.cursor))
         command = ["native-reference/target/release/jarvis-dialogue-mass", str(parent / "vocab.jrvbpe"),
                    str(replay_path), str(validation),

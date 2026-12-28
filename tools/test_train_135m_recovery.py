@@ -140,6 +140,34 @@ class ContinualRetentionTests(unittest.TestCase):
         return "\n".join([base, self.transcript(before, "EXAM_BEFORE"),
             self.transcript(after), f"REPLAY_CURSOR start={baseline.cursor} end={baseline.cursor+size-size//period} windows=84"])
 
+    def test_broad_resume_and_accounting(self):
+        b = self.baseline()
+        def sample(n):
+            k = n // 20
+            text = self.round_log(b, self.questions[:5], self.questions[:5], n, 20)
+            return (text.replace(f"replay_updates={19*k} corpus_updates={k}", f"replay_updates={k} corpus_updates={14*k}")
+                    .replace(f"end={19*k} windows", f"end={k} windows")
+                    + f"\nHISTORY updates={5*k} targets=60 cursor=120:3 completed_frames=1")
+        for size in (20, 40):
+            text = sample(size)
+            info = gate(text, 400, size, 20, baseline=b)
+            self.assertTrue(info["passed"])
+            self.assertEqual(info["history_cursor"], "120:3")
+            self.assertEqual(info["continual"]["replay_cursor"], size // 20)
+            self.assertEqual(info["replay_targets"], 20)
+            for invalid in ("", "HISTORY updates=0 targets=60 cursor=120:3 completed_frames=1"):
+                with self.assertRaises(ValueError):
+                    gate(text.split("HISTORY")[0]+invalid, 400, size, 20, baseline=b)
+        with tempfile.TemporaryDirectory() as tmp:
+            def attempt(i, n, period, scale):
+                out = Path(tmp) / str(i)
+                out.mkdir()
+                text = sample(n)
+                return out, text.replace("AFTER loss=1.0", "AFTER loss=1.5") if i == 1 else text
+            _, info = recover(400, 40, attempt, Path(tmp)/"diag", baseline=b)
+            self.assertEqual(info["end_step"], 420)
+            self.assertEqual(info["continual"]["replay_cursor"], 1)
+
     def test_stratified_replay_preserves_all_rows_and_has_no_exam_prompts(self):
         rows = read_tsv(self.replay)
         self.assertEqual(len(rows), 84)

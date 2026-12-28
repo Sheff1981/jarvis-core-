@@ -35,7 +35,7 @@ jobs:
       parent_artifact: ${{ needs.plan.outputs.artifact }}
       parent_run: ${{ fromJSON(needs.plan.outputs.run) }}
       start_step: ${{ fromJSON(needs.plan.outputs.step) }}
-      updates: 16
+      updates: 40
       external_parent: true
   round2:
     needs: round1
@@ -44,7 +44,7 @@ jobs:
       parent_artifact: ${{ needs.round1.outputs.artifact }}
       parent_run: 0
       start_step: ${{ fromJSON(needs.round1.outputs.step) }}
-      updates: 16
+      updates: 40
       external_parent: false
   round3:
     needs: round2
@@ -53,7 +53,7 @@ jobs:
       parent_artifact: ${{ needs.round2.outputs.artifact }}
       parent_run: 0
       start_step: ${{ fromJSON(needs.round2.outputs.step) }}
-      updates: 16
+      updates: 40
       external_parent: false
   round4:
     needs: round3
@@ -62,5 +62,5 @@ jobs:
       parent_artifact: ${{ needs.round3.outputs.artifact }}
       parent_run: 0
       start_step: ${{ fromJSON(needs.round3.outputs.step) }}
-      updates: 16
+      updates: 40
       external_parent: false

@@ -93,7 +93,7 @@ jobs:
           python tools/dialogue_frame.py normalized train train.jrvdlg
           python tools/dialogue_frame.py normalized validation validation.jrvdlg
           sha256sum -c previous/FRAME_SHA256SUMS
-      - name: Train with balanced replay, knowledge ledger and adaptive rollback
+      - name: Train with 70% fresh, 25% history, 5% lessons, knowledge ledger and adaptive rollback
         id: training
         run: |
           set -euo pipefail
@@ -103,7 +103,11 @@ jobs:
           end=$(sed -n 's/^steps=//p' result/manifest.txt)
           [[ "$end" =~ ^[0-9]+$ ]]
           delta=$((end - START_STEP))
-          [[ "$delta" == 4 || "$delta" == 8 || "$delta" == 16 ]]
+          if [[ "$UPDATES" == 40 ]]; then
+            [[ "$delta" == 20 || "$delta" == 40 ]]
+          else
+            [[ "$delta" == 4 || "$delta" == 8 || "$delta" == 16 ]]
+          fi
           test "$delta" -le "$UPDATES"
           read -r cursor_step offset consumed < result/cursor.txt
           test "$cursor_step" = "$end"

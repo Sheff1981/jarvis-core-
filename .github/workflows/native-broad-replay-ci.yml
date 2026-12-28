@@ -1,0 +1,18 @@
+name: Native broad replay tests
+on:
+  push:
+    branches: [feature/native-model-init]
+    paths:
+      - '.github/workflows/native-broad-replay-ci.yml'
+      - 'native-reference/src/bin/jarvis-dialogue-mass.rs'
+      - 'tools/*135m_recovery.py'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python -m unittest discover -s tools -p test_train_135m_recovery.py
+      - run: cargo test --manifest-path native-reference/Cargo.toml --bin jarvis-dialogue-mass

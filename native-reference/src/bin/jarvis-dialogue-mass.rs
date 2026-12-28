@@ -96,10 +96,19 @@ impl<R: Read+Seek> FrameStream<R> {
 fn replay_period_and_scale(period:&str,scale:&str,steps:usize)->io::Result<(usize,f64)>{
     let period:usize=period.parse().map_err(|_|bad("Invalid replay period"))?;
     let scale:f64=scale.parse().map_err(|_|bad("Invalid learning rate scale"))?;
-    if ![2,4,8].contains(&period)||steps%period!=0||!scale.is_finite()||scale<=0.||scale>1.{return Err(bad("Invalid recovery policy"));}
+    if ![2,4,8,20].contains(&period)||steps%period!=0||!scale.is_finite()||scale<=0.||scale>1.{return Err(bad("Invalid recovery policy"));}
     Ok((period,scale))
 }
-fn is_replay(i:usize,period:usize)->bool{(i+1)%period!=0}
+fn is_replay(i:usize,period:usize)->bool{if period==20{i%20==0}else{(i+1)%period!=0}}
+fn is_history(i:usize,period:usize)->bool{period==20 && i%4==3}
+
+// A second reader may only revisit the prefix committed by the parent.
+fn history_window<R:Read+Seek>(s:&mut FrameStream<R>,limit:(u64,usize),tok:&ByteBpe,context:usize)->io::Result<TrainingWindow>{
+    if s.cursor()>=limit{return Err(bad("History exceeds accepted prefix"));}
+    let w=s.next_window(tok,context)?.ok_or_else(||bad("Unexpected history EOF"))?;
+    if s.cursor()>limit{return Err(bad("History crossed parent cursor"));}
+    Ok(w)
+}
 /// New continual rounds use a stable absolute replay cursor rather than
 /// recalculating it from the current retry's period. Legacy callers still
 /// follow their original deterministic policy.
@@ -162,6 +171,17 @@ fn run()->io::Result<()>{
     let offset=fields[1].parse().map_err(|_|bad("Invalid byte offset"))?;
     let consumed=fields[2].parse().map_err(|_|bad("Invalid window offset"))?;
     let mut stream=FrameStream::new(BufReader::new(fs::File::open(&a[4])?),offset,consumed,allow)?;
+    let history_limit=(offset,consumed);
+    let open_history=|pos:(u64,usize)|FrameStream::new(BufReader::new(fs::File::open(&a[4])?),pos.0,pos.1,allow);
+    let mut history=if period==20{
+        if replay_cursor.is_none()||history_limit<=(9,0){return Err(bad("Missing accepted history"));}
+        let raw=std::env::var("JARVIS_HISTORY").map_err(|_|bad("Missing history cursor"))?;
+        let (o,c)=raw.split_once(':').ok_or_else(||bad("Malformed history cursor"))?;
+        let pos=(o.parse().map_err(|_|bad("History offset"))?,c.parse().map_err(|_|bad("History index"))?);
+        if pos>history_limit{return Err(bad("Unseen history"));}
+        Some(open_history(pos)?)
+    }else{None};
+    let (mut revisits,mut history_targets)=(0usize,0usize);
     let mut heldout=FrameStream::new(BufReader::new(fs::File::open(&a[5])?),9,0,allow)?;
     let mut external_valid=Vec::new();
     for _ in 0..8{if let Some(w)=heldout.next_window(&tok,CONTEXT)?{external_valid.push(w);}else{break;}}
@@ -178,19 +198,24 @@ fn run()->io::Result<()>{
     println!("TRAIN_POLICY replay_period={period} lr_scale={scale} base_lr={base_lr} effective_lr={effective_lr}");
     let(mut old_steps,mut new_steps,mut all_targets,mut mass_targets,mut all_input)=(0usize,0usize,0usize,0usize,0usize);
     for i in 0..steps{
+        let owned;
         let (w,source)=if is_replay(i,period){
             let index=replay_index(start_step,old_steps,period,train.len(),replay_cursor);
             old_steps+=1;(&train[index],"replay")
+        }else if is_history(i,period){
+            let h=history.as_mut().ok_or_else(||bad("Missing history reader"))?;
+            if h.cursor()==history_limit{*h=open_history((9,0))?;}
+            owned=history_window(h,history_limit,&tok,CONTEXT)?;
+            revisits+=1;
+            (&owned,"history")
         }else{
-            // The owned window outlives this iteration and does not retain previous batches.
-            // Perform update here to avoid borrowing a temporary.
-            let w=stream.next_window(&tok,CONTEXT)?.ok_or_else(||bad("Corpus exhausted; record epoch boundary before restart"))?;
-            let r=t.step(&w.inputs,&w.targets,SCRATCH).map_err(model_error)?;
-            new_steps+=1;all_targets+=r.metrics.supervised_tokens;mass_targets+=r.metrics.supervised_tokens;all_input+=w.inputs.len();
-            println!("TRAIN step={} source=mass loss={} accuracy={} targets={} inputs={} grad_norm={}",r.step,r.metrics.loss,r.metrics.accuracy,r.metrics.supervised_tokens,w.inputs.len(),r.gradient_norm);
-            continue;
+            owned=stream.next_window(&tok,CONTEXT)?.ok_or_else(||bad("Corpus exhausted; record epoch boundary before restart"))?;
+            new_steps+=1;
+            (&owned,"mass")
         };
         let r=t.step(&w.inputs,&w.targets,SCRATCH).map_err(model_error)?;
+        if source=="mass"{mass_targets+=r.metrics.supervised_tokens;}
+        if source=="history"{history_targets+=r.metrics.supervised_tokens;}
         all_targets+=r.metrics.supervised_tokens;all_input+=w.inputs.len();
         println!("TRAIN step={} source={} loss={} accuracy={} targets={} inputs={} grad_norm={}",r.step,source,r.metrics.loss,r.metrics.accuracy,r.metrics.supervised_tokens,w.inputs.len(),r.gradient_norm);
     }
@@ -199,6 +224,11 @@ fn run()->io::Result<()>{
     println!("VALIDATION_AFTER loss={} accuracy={} tokens={}",after.0,after.1,after.2);
     println!("CORPUS_VALIDATION_AFTER loss={} accuracy={} tokens={} windows={}",ext_after.0,ext_after.1,ext_after.2,external_valid.len());
     if t.steps()!=start_step+steps as u64||mass_targets==0||!after.0.is_finite()||!ext_after.0.is_finite(){return Err(bad("Invalid training result"));}
+    if let Some(h)=history{
+        let (o,c)=h.cursor();
+        let completed=stream.records-u64::from(stream.cursor().1>0);
+        println!("HISTORY updates={revisits} targets={history_targets} cursor={o}:{c} completed_frames={completed}");
+    }
     println!("MASS_COUNTS replay_updates={old_steps} corpus_updates={new_steps} frames_touched={} supervised_targets={all_targets} corpus_targets={mass_targets} input_tokens={all_input}",stream.records);
     if let Some(cursor)=replay_cursor{
         let end=cursor.checked_add(old_steps as u64).ok_or_else(||bad("Replay cursor overflow"))?;
@@ -250,6 +280,17 @@ mod tests{
         assert_eq!(replay_index(416,0,2,84,Some(95)),11);
         assert_eq!(replay_index(400,0,4,84,None),300%84);
     }
+    #[test]fn broad_mix_and_partial_frame_boundary(){
+        assert_eq!(replay_period_and_scale("20","0.01",40).unwrap().0,20);
+        assert_eq!((0..40).filter(|&i|is_replay(i,20)).count(),2);
+        assert_eq!((0..40).filter(|&i|is_history(i,20)).count(),10);
+        assert!((0..40).all(|i|!(is_history(i,20)&&is_replay(i,20))));
+        let t=ByteBpe::new(&[]).unwrap();
+        let mut h=FrameStream::new(Cursor::new(frame()),9,0,true).unwrap();
+        history_window(&mut h,(9,1),&t,8).unwrap();
+        assert_eq!(h.cursor(),(9,1));
+        assert!(history_window(&mut h,(9,1),&t,8).is_err());
+    }
     #[test]fn resume_exactly_and_approval(){
         let t=ByteBpe::new(&[]).unwrap();let b=frame();
         assert!(FrameStream::new(Cursor::new(&b),9,0,false).is_err());
@@ -266,4 +307,3 @@ mod tests{
         }
     }
 }
-
