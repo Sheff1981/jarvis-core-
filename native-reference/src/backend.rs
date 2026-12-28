@@ -1,4 +1,4 @@
-use crate::{Error,Matrix,storage::{Tensor,Storage},tensor::Shape};
+use crate::{Error,storage::{Tensor,Storage},tensor::Shape};
 pub trait Backend {
     fn attention(&self,q:&Tensor,k:&Tensor,v:&Tensor,heads:usize,causal:bool,query_offset:usize,budget:usize)->Result<Tensor,Error>;
     fn rope(&self,x:&Tensor,heads:usize,offset:usize,budget:usize)->Result<Tensor,Error>;
@@ -158,11 +158,19 @@ impl Backend for CpuReference {
         let (ad,bd)=(a.shape().dims(),b.shape().dims());
         if ad.len()!=2 || bd.len()!=2 || ad[1]!=bd[0]{return Err(Error::Shape);}
         let shape=Shape::new(&[ad[0],bd[1]])?;
-        let scratch=a.shape().bytes(4)?.checked_add(b.shape().bytes(4)?).and_then(|n|n.checked_add(shape.bytes(4).ok()?.checked_mul(2)?)).ok_or(Error::Budget)?;
-        if scratch>budget{return Err(Error::Budget);}
-        let am=Matrix::new(ad[0],ad[1],fp32(a)?.to_vec())?;
-        let bm=Matrix::new(bd[0],bd[1],fp32(b)?.to_vec())?;
-        Tensor::from_f32(shape,am.matmul(&bm)?.values().to_vec(),budget)
+        let (m,k,n)=(ad[0],ad[1],bd[1]);
+        let work=m.checked_mul(k).and_then(|v|v.checked_mul(n)).ok_or(Error::Budget)?;
+        if work>crate::DENSE_WORK_LIMIT || shape.elements()>crate::PARAMETER_LIMIT || shape.bytes(4)?>budget{return Err(Error::Budget);}
+        let (av,bv)=(fp32(a)?,fp32(b)?);
+        if av.len()>crate::PARAMETER_LIMIT || bv.len()>crate::PARAMETER_LIMIT{return Err(Error::Budget);}
+        // Borrow input weights; allocate only the result, preserving accumulation order.
+        let mut out=Vec::new();
+        out.try_reserve_exact(shape.elements()).map_err(|_|Error::Budget)?;
+        out.resize(shape.elements(),0.0);
+        for i in 0..m { for p in 0..k { for j in 0..n {
+            out[i*n+j]+=av[i*k+p]*bv[p*n+j];
+        }}}
+        Tensor::from_f32(shape,out,budget)
     }
     fn softmax_last(&self,x:&Tensor,budget:usize)->Result<Tensor,Error>{
         let width=*x.shape().dims().last().ok_or(Error::Shape)?;
@@ -306,6 +314,13 @@ mod tests{
     #[test] fn residual(){let a=t(&[2],vec![1.,2.]);assert_eq!(fp32(&CpuReference.add(&a,&a,8).unwrap()).unwrap(),&[2.,4.]);}
     use super::*;
     fn t(d:&[usize],v:Vec<f32>)->Tensor{Tensor::from_f32(Shape::new(d).unwrap(),v,1024).unwrap()}
+    #[test] fn large_borrowed_projection(){
+        let a=Tensor::from_f32(Shape::new(&[1,1024]).unwrap(),vec![1.;1024],4096).unwrap();
+        let b=Tensor::from_f32(Shape::new(&[1024,1025]).unwrap(),vec![1.;1024*1025],4*1024*1025).unwrap();
+        let y=CpuReference.matmul(&a,&b,1025*4).unwrap();
+        assert!(fp32(&y).unwrap().iter().all(|&x|x==1024.));
+        assert!(matches!(CpuReference.matmul(&a,&b,1025*4-1),Err(Error::Budget)));
+    }
     #[test] fn product(){let a=t(&[1,2],vec![2.,3.]);let b=t(&[2,1],vec![4.,5.]);assert_eq!(fp32(&CpuReference.matmul(&a,&b,1024).unwrap()).unwrap(),&[23.]);}
     #[test] fn stable(){let a=t(&[2,2],vec![1000.,1000.,-1000.,-1000.]);assert_eq!(fp32(&CpuReference.softmax_last(&a,16).unwrap()).unwrap(),&[0.5;4]);}
     #[test] fn budget(){let a=t(&[1,2],vec![2.,3.]);assert!(matches!(CpuReference.softmax_last(&a,4),Err(Error::Budget)));}

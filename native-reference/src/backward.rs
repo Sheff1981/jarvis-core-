@@ -21,7 +21,7 @@ fn guard(budget:usize,parts:&[(usize,usize)])->Result<(),Error>{
     if size>budget{return Err(Error::Budget);}Ok(())
 }
 fn work(n:usize,m:usize,k:usize)->Result<(),Error>{
-    if n.checked_mul(m).and_then(|v|v.checked_mul(k)).ok_or(Error::Budget)?>64*crate::LIMIT{
+    if n.checked_mul(m).and_then(|v|v.checked_mul(k)).ok_or(Error::Budget)?>crate::DENSE_WORK_LIMIT{
         return Err(Error::Budget);
     }Ok(())
 }
@@ -49,10 +49,20 @@ pub fn matmul_backward(a:&Tensor,b:&Tensor,dy:&Tensor,budget:usize)->Result<Pair
         let sum=(0..n).map(|j|g[i*n+j] as f64*bv[p*n+j] as f64).sum::<f64>();
         da.push(sum as f32);
     }}
-    for p in 0..k{for j in 0..n{
-        let sum=(0..m).map(|i|av[i*k+p] as f64*g[i*n+j] as f64).sum::<f64>();
-        db.push(sum as f32);
-    }}
+    // Fixed-size tiles keep upstream reads contiguous without heap scratch.
+    for p in 0..k{
+        for base in (0..n).step_by(32){
+            let width=(n-base).min(32);
+            let mut sums=[0.0f64;32];
+            for i in 0..m{
+                let a=av[i*k+p] as f64;
+                for (s,&v) in sums[..width].iter_mut().zip(&g[i*n+base..i*n+base+width]){
+                    *s+=a*v as f64;
+                }
+            }
+            db.extend(sums[..width].iter().map(|&s|s as f32));
+        }
+    }
     Ok(PairGrad{first:Tensor::from_f32(a.shape().clone(),da,budget)?,
         second:Tensor::from_f32(b.shape().clone(),db,budget)?})
 }
@@ -175,7 +185,7 @@ pub fn embedding_backward(ids:&[usize],dy:&Tensor,vocab:usize,budget:usize)->Res
         return Err(Error::Shape);
     }
     let shape=Shape::new(&[vocab,d[1]])?;
-    if shape.elements()>crate::LIMIT{return Err(Error::Budget);}
+    if shape.elements()>crate::PARAMETER_LIMIT{return Err(Error::Budget);}
     let g=vals(dy)?;
     guard(budget,&[(shape.elements(),12)])?;
     let mut out=zeros(shape.elements())?;
@@ -202,6 +212,50 @@ mod tests{
             let denom=(p[i]-m[i]) as f64;
             let numeric=(f(&t(x.shape().dims(),&p))-f(&t(x.shape().dims(),&m)))/denom;
             assert!((numeric-a as f64).abs()<tol,"index {i}: {a} vs {numeric}");
+        }
+    }
+    #[test] fn matmul_tiled_matches_scalar(){
+        for n in [1,31,32,33,65]{
+            let (m,k)=(7,5);
+            let a:Vec<f32>=(0..m*k).map(|i|((i%13) as f32-6.0)/7.0).collect();
+            let b=vec![0.25;k*n];
+            let g:Vec<f32>=(0..m*n).map(|i|((i%17) as f32-8.0)/9.0).collect();
+            let d=matmul_backward(&t(&[m,k],&a),&t(&[k,n],&b),&t(&[m,n],&g),B).unwrap();
+            for p in 0..k{for j in 0..n{
+                let expected=(0..m).map(|i|a[i*k+p] as f64*g[i*n+j] as f64).sum::<f64>() as f32;
+                assert_eq!(vals(&d.second).unwrap()[p*n+j].to_bits(),expected.to_bits());
+            }}
+        }
+    }
+    #[test]
+    #[ignore = "release performance measurement"]
+    fn matmul_backward_benchmark(){
+        use std::{hint::black_box,time::Instant};
+        let budget=64*1024*1024;
+        for (m,k,n) in [(128,768,768),(128,768,2048)]{
+            let make=|rows,cols| Tensor::from_f32(Shape::new(&[rows,cols]).unwrap(),
+                (0..rows*cols).map(|i|((i%97) as f32-48.0)/49.0).collect(),budget).unwrap();
+            let (a,b,g)=(make(m,k),make(k,n),make(m,n));
+            let (av,bv,gv)=(vals(&a).unwrap(),vals(&b).unwrap(),vals(&g).unwrap());
+            let scalar=||{
+                let da:Vec<f32>=(0..m).flat_map(|i|(0..k).map(move |p|
+                    (0..n).map(|j|gv[i*n+j] as f64*bv[p*n+j] as f64).sum::<f64>() as f32)).collect();
+                let db:Vec<f32>=(0..k).flat_map(|p|(0..n).map(move |j|
+                    (0..m).map(|i|av[i*k+p] as f64*gv[i*n+j] as f64).sum::<f64>() as f32)).collect();
+                (da,db)
+            };
+            let reference=scalar();
+            let actual=matmul_backward(&a,&b,&g,budget).unwrap();
+            for (expected,observed) in [(&reference.0,&actual.first),(&reference.1,&actual.second)]{
+                assert!(expected.iter().zip(vals(observed).unwrap()).all(|(x,y)|x.to_bits()==y.to_bits()));
+            }
+            let mut old=Vec::new();let mut new=Vec::new();
+            for _ in 0..3{
+                let start=Instant::now();black_box(scalar());old.push(start.elapsed().as_secs_f64());
+                let start=Instant::now();black_box(matmul_backward(&a,&b,&g,budget).unwrap());new.push(start.elapsed().as_secs_f64());
+            }
+            old.sort_by(f64::total_cmp);new.sort_by(f64::total_cmp);
+            println!("BACKWARD_BENCH m={m} k={k} n={n} scalar_s={} tiled_s={} speedup={} exact=true",old[1],new[1],old[1]/new[1]);
         }
     }
     #[test] fn matmul_finite_difference(){

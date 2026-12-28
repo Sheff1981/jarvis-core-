@@ -1,0 +1,75 @@
+name: Prepare school lessons with dialogue replay
+on:
+  push:
+    branches: [feature/native-model-init]
+    paths: ['.github/workflows/native-school-replay-prepare.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          repository: Sheff1981/jarvis-data
+          run-id: 52162093852
+          name: jarvis-original-school-v1
+          github-token: ${{ github.token }}
+          path: school
+      - name: Verify source and build balanced supplemental curriculum
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, json, pathlib, collections
+          root=pathlib.Path('school')
+          manifest=json.loads((root/'manifest.json').read_text())
+          assert manifest['training_approved'] is True
+          splits={}
+          for split in ('train','validation','test'):
+              p=root/(split+'.tsv')
+              assert hashlib.sha256(p.read_bytes()).hexdigest()==manifest['sha256'][p.name]
+              rows=p.read_text().splitlines()
+              assert len(rows)==manifest['counts'][split]
+              pairs=[tuple(s.split('\t')) for s in rows]
+              assert all(len(p)==2 and all(p) for p in pairs)
+              assert len({q for q,a in pairs})==len(rows)
+              splits[split]=dict(pairs)
+          assert not any(set(splits[a])&set(splits[b]) for a,b in [('train','validation'),('train','test'),('validation','test')])
+          def topic(q):
+              if q.startswith(('Сколько будет','Вычисли','Вычти')): return 'arithmetic'
+              if q.startswith(('Тело движется','На тело массой')): return 'physics'
+              if q.startswith('Прямоугольник'): return 'geometry'
+              if q.startswith(('Какова форма','Вставь слово')): return 'russian'
+              return 'reading'
+          def key(s): return hashlib.sha256(('jarvis-school-replay-v1:'+s).encode()).hexdigest()
+          buckets=collections.defaultdict(list)
+          for q,a in splits['train'].items(): buckets[topic(q)].append(q)
+          assert set(buckets)=={'arithmetic','physics','geometry','russian','reading'}
+          chosen=[]
+          for category, items in sorted(buckets.items()):
+              chosen.extend(sorted(items,key=key)[:32])
+          chosen.sort(key=key)
+          assert len(chosen)==len(set(chosen)) and len(chosen)>=100
+          out=pathlib.Path('curriculum');out.mkdir()
+          target=out/'supplement.tsv'
+          target.write_text(''.join(q+'\t'+splits['train'][q]+'\n' for q in chosen))
+          original=pathlib.Path('native-reference/corpora/dialogue-ru-v2')
+          old_questions={line.split('\t',1)[0] for p in [original/'train.tsv',original/'validation.tsv'] for line in p.read_text().splitlines() if line.strip()}
+          assert not set(chosen)&old_questions
+          report={'source_run':52162093852,'source_train_rows':len(splits['train']),'selected_rows':len(chosen),'selected_topics':dict(collections.Counter(map(topic,chosen))),'dialogue_replay_ratio':'3:1','supplement_sha256':hashlib.sha256(target.read_bytes()).hexdigest(),'dialogue_validation_sha256':hashlib.sha256((original/'validation.tsv').read_bytes()).hexdigest(),'weights_trained':False}
+          (out/'manifest.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
+          print('PASS SCHOOL_REPLAY_PREPARED',json.dumps(report,ensure_ascii=False))
+          PY
+      - name: Compile replay-capable trainer
+        run: cargo check --manifest-path native-reference/Cargo.toml --bin jarvis-dialogue-pilot
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-school-replay-curriculum-v1
+          path: curriculum
+          retention-days: 7
+          if-no-files-found: error

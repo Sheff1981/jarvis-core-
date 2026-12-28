@@ -1,0 +1,63 @@
+name: Native checkpoint comparative exam
+on:
+  push:
+    branches: [feature/native-model-init]
+    paths: ['.github/workflows/native-comparative-exam.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  exam:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - step: 336
+            artifact: 18011783965
+            digest: 7649fe40adb20bad96adb1d3cbb571d1019d722f9b775f72896865873baa010c
+          - step: 432
+            artifact: 18022566203
+            digest: a6fbe8c97feaf451e9c46cd7d69265210942f1ee91ed1b15d26778ce785b11b1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile examiner and test metrics
+        run: |
+          cargo build --release --manifest-path native-reference/Cargo.toml --bin jarvis-dialogue-exam
+          python3 tools/dialogue_language_metrics.py --self-test
+      - name: Restore verified checkpoint
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ matrix.artifact }}
+          DIGEST: ${{ matrix.digest }}
+        run: |
+          set -euo pipefail
+          gh api "/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT/zip" > checkpoint.zip
+          echo "$DIGEST  checkpoint.zip" | sha256sum -c -
+          unzip -q checkpoint.zip -d checkpoint
+          rm checkpoint.zip
+          test -f checkpoint/trainer.jrvt
+          test -f checkpoint/vocab.jrvbpe
+      - name: Read-only structured exam
+        env:
+          STEP: ${{ matrix.step }}
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          bank=native-reference/corpora/exam-v1/structured-probe.tsv
+          test "$(wc -l < "$bank")" -eq 500
+          sha256sum "$bank" > report/bank.sha256
+          # Balanced first ten questions per category for initial timing baseline.
+          head -n 50 "$bank" > report/probe.tsv
+          native-reference/target/release/jarvis-dialogue-exam checkpoint/vocab.jrvbpe checkpoint/trainer.jrvt report/probe.tsv | tee report/exam.log
+          grep -F "EXAM_CHECKPOINT step=$STEP " report/exam.log
+          grep -E '^EXAM_RESULT exact=[0-9]+ total=50$' report/exam.log
+          python3 tools/dialogue_language_metrics.py report/exam.log > report/metrics.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: comparative-exam-${{ matrix.step }}
+          path: report/
+          retention-days: 7

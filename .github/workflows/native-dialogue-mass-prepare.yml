@@ -1,0 +1,142 @@
+name: JARVIS 502k corpus preparation
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/native-model-init]
+    paths: ['.github/workflows/native-dialogue-mass-prepare.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  normalize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: dialogue-pinned-pilot
+          repository: Sheff1981/jarvis-data
+          run-id: 52167834613
+          github-token: ${{ github.token }}
+          path: staging
+      - run: pip install 'pyarrow==19.0.1'
+      - name: Normalize, deduplicate and partition
+        run: |
+          python - <<'PY'
+          import collections, contextlib, hashlib, json, sqlite3, unicodedata
+          from pathlib import Path
+          import pyarrow.parquet as pq
+
+          root=Path("staging")
+          out=Path("normalized")
+          out.mkdir()
+          manifest=json.loads((root/"manifest.json").read_text())
+          sources={x["source"]:x for x in manifest}
+          assert sum(x["rows"] for x in manifest)==502063
+          assert all(x.get("revision") and x.get("file") for x in manifest)
+          roles={"user":"user","human":"user","assistant":"assistant","gpt":"assistant","bot":"assistant","system":"system"}
+          def clean(s):
+              if not isinstance(s,str):
+                  return ""
+              s=unicodedata.normalize("NFC",s.replace("\r\n","\n").replace("\r","\n")).strip()
+              if any(unicodedata.category(c)=="Cc" and c not in "\n\t" for c in s):
+                  return ""
+              return s
+          def canonical(raw):
+              if not isinstance(raw,list) or not raw:
+                  return None
+              result=[]
+              for msg in raw:
+                  if not isinstance(msg,dict):
+                      return None
+                  role=roles.get(str(msg.get("role","")).strip().lower())
+                  value=clean(msg.get("content"))
+                  if not role or not value:
+                      return None
+                  result.append({"role":role,"content":value})
+              core=result[1:] if result[0]["role"]=="system" else result
+              if not core or len(core)%2 or any(m["role"]!=("user" if i%2==0 else "assistant") for i,m in enumerate(core)):
+                  return None
+              return result
+          def key(text):
+              return " ".join(text.casefold().split())
+          def digest(value):
+              return hashlib.sha256(value.encode("utf-8")).hexdigest()
+          def fingerprint(messages):
+              return digest(json.dumps([(m["role"],key(m["content"])) for m in messages],ensure_ascii=False,separators=(",",":")))
+          def group(messages):
+              return digest(key(next(m["content"] for m in messages if m["role"]=="user")))
+          def partition(prompt_hash):
+              n=int(prompt_hash[:16],16)%100
+              return "train" if n<96 else "validation" if n<98 else "test"
+          a=canonical([{"role":"human","content":" Привет "},{"role":"gpt","content":"Здравствуй"}])
+          b=canonical([{"role":"user","content":"ПРИВЕТ"},{"role":"assistant","content":"здравствуй"}])
+          assert a and b and fingerprint(a)==fingerprint(b) and group(a)==group(b)
+          assert canonical([{"role":"assistant","content":"нет"}]) is None
+          assert canonical([{"role":"user","content":"x"},{"role":"assistant","content":"x\x00"}]) is None
+          stats=collections.Counter()
+          per_source=collections.defaultdict(collections.Counter)
+          shards=[]
+          with sqlite3.connect("dedup.sqlite") as db, contextlib.ExitStack() as stack:
+              db.execute("create table seen (hash text primary key) without rowid")
+              files={s:stack.enter_context((out/(s+".jsonl")).open("w",encoding="utf-8")) for s in ("train","validation","test")}
+              for p in sorted(root.rglob("*.parquet")):
+                  rel=p.relative_to(root)
+                  meta=next(x for x in manifest if x["file"]==p.name)
+                  source=meta["source"]
+                  with p.open("rb") as f:
+                      assert hashlib.file_digest(f,"sha256").hexdigest()==meta["sha256"]
+                  pqf=pq.ParquetFile(p)
+                  col="conversations" if "conversations" in pqf.schema_arrow.names else "conversation"
+                  assert col in pqf.schema_arrow.names
+                  fields=[col]+(["source"] if "source" in pqf.schema_arrow.names else [])
+                  index=0
+                  for batch in pqf.iter_batches(batch_size=256,columns=fields):
+                      for row in batch.to_pylist():
+                          index+=1
+                          stats["input"]+=1
+                          per_source[source]["input"]+=1
+                          messages=canonical(row[col])
+                          reason=None
+                          if messages is None:
+                              reason="invalid_dialogue"
+                          elif sum(len(m["content"].encode("utf-8")) for m in messages)>1048576:
+                              reason="oversized"
+                          else:
+                              h=fingerprint(messages)
+                              if not db.execute("insert or ignore into seen values (?)",(h,)).rowcount:
+                                  reason="duplicate"
+                          if reason:
+                              stats[reason]+=1
+                              per_source[source][reason]+=1
+                              continue
+                          g=group(messages)
+                          split=partition(g)
+                          record={"id":h,"prompt_group":g,"messages":messages,"dataset":source,"revision":meta["revision"],"origin":row.get("source"),"shard":str(rel),"row":index,"training_approved":meta.get("training_approved",False)}
+                          files[split].write(json.dumps(record,ensure_ascii=False,separators=(",",":"))+"\n")
+                          stats[split]+=1
+                          per_source[source][split]+=1
+                      db.commit()
+                  assert index==pqf.metadata.num_rows
+                  shards.append({"path":str(rel),"rows":index})
+              assert stats["input"]==sum(stats[k] for k in ("invalid_dialogue","oversized","duplicate","train","validation","test"))
+              assert all(stats[k]>0 for k in ("train","validation","test"))
+          hashes={}
+          for p in sorted(out.glob("*.jsonl")):
+              with p.open("rb") as f:
+                  hashes[p.name]={"sha256":hashlib.file_digest(f,"sha256").hexdigest(),"bytes":p.stat().st_size}
+          report={"schema_version":1,"training_approved":all(x.get("training_approved",False) for x in manifest),"sources":manifest,"shards":shards,"counts":dict(stats),"per_source":dict(per_source),"outputs":hashes,"split":"96/2/2 deterministic by normalized first user prompt","dedup":"SHA256 of casefolded whitespace-normalized role/content pairs","limitations":"Structural checks only, no comprehensive privacy or source-rights clearance."}
+          (out/"manifest.json").write_text(json.dumps(report,ensure_ascii=False,indent=2))
+          print("NORMALIZATION_COUNTS",json.dumps(dict(stats),sort_keys=True))
+          print("PER_SOURCE",json.dumps(dict(per_source)))
+          print("TRAINING_APPROVED",report["training_approved"])
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-dialogue-mass-normalized-v1
+          path: normalized
+          retention-days: 7
+          if-no-files-found: error

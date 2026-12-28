@@ -1,0 +1,93 @@
+name: Native 135M continued foundation pretraining
+on:
+  push:
+    branches: [feature/native-model-init]
+    paths:
+      - '.github/workflows/native-135m-foundation.yml'
+      - 'native-reference/src/bin/jarvis-foundation.rs'
+      - 'tools/*foundation*.py'
+      - '.github/workflows/native-135m-foundation-round.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test full-text dataset split and native training windows
+        run: |
+          set -euo pipefail
+          python -m unittest discover -s tools -p test_prepare_foundation_corpus.py
+          python -m unittest discover -s tools -p test_foundation_report.py
+          cargo test --manifest-path native-reference/Cargo.toml --bin jarvis-foundation
+      - name: Acquire immutable Russian encyclopedia text shard
+        run: |
+          set -euo pipefail
+          python -m pip install --only-binary=:all: 'pyarrow==19.0.1'
+          mkdir -p source
+          shard=train-00000-of-00021.parquet
+          curl --fail --location --retry 4 --retry-delay 5 --connect-timeout 30 --max-time 1500 \
+            "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/90f4255398cf28a623e5843079bd99bce484e8ba/20231101.ru/$shard" -o "source/$shard"
+          python tools/prepare_foundation_corpus.py foundation-corpus "source/$shard"
+          sha256sum "source/$shard" > foundation-corpus/SOURCE_SHA256SUMS
+          (cd foundation-corpus && sha256sum *.jrvtext articles.jsonl.gz manifest.json SOURCE_SHA256SUMS > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-foundation-wikipedia-ru-v1
+          path: foundation-corpus/
+          retention-days: 7
+          compression-level: 1
+          if-no-files-found: error
+  round1:
+    needs: prepare
+    uses: ./.github/workflows/native-135m-foundation-round.yml
+  round2:
+    needs: round1
+    uses: ./.github/workflows/native-135m-foundation-round.yml
+    with:
+      parent_artifact: ${{ needs.round1.outputs.artifact }}
+      parent_step: ${{ needs.round1.outputs.step }}
+  round3:
+    needs: round2
+    uses: ./.github/workflows/native-135m-foundation-round.yml
+    with:
+      parent_artifact: ${{ needs.round2.outputs.artifact }}
+      parent_step: ${{ needs.round2.outputs.step }}
+  round4:
+    needs: round3
+    uses: ./.github/workflows/native-135m-foundation-round.yml
+    with:
+      parent_artifact: ${{ needs.round3.outputs.artifact }}
+      parent_step: ${{ needs.round3.outputs.step }}
+  round5:
+    needs: round4
+    uses: ./.github/workflows/native-135m-foundation-round.yml
+    with:
+      parent_artifact: ${{ needs.round4.outputs.artifact }}
+      parent_step: ${{ needs.round4.outputs.step }}
+  round6:
+    needs: round5
+    uses: ./.github/workflows/native-135m-foundation-round.yml
+    with:
+      parent_artifact: ${{ needs.round5.outputs.artifact }}
+      parent_step: ${{ needs.round5.outputs.step }}
+  round7:
+    needs: round6
+    uses: ./.github/workflows/native-135m-foundation-round.yml
+    with:
+      parent_artifact: ${{ needs.round6.outputs.artifact }}
+      parent_step: ${{ needs.round6.outputs.step }}
+  round8:
+    needs: round7
+    uses: ./.github/workflows/native-135m-foundation-round.yml
+    with:
+      parent_artifact: ${{ needs.round7.outputs.artifact }}
+      parent_step: ${{ needs.round7.outputs.step }}

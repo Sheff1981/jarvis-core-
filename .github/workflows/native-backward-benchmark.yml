@@ -1,0 +1,25 @@
+name: Native backward benchmark
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/native-backward-benchmark.yml'
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Backward regression tests
+        run: cargo test --release --manifest-path native-reference/Cargo.toml --lib backward::tests
+      - name: Measure scalar versus tiled
+        run: |
+          set -o pipefail
+          cargo test --release --manifest-path native-reference/Cargo.toml --lib matmul_backward_benchmark -- --ignored --nocapture | tee benchmark.txt
+          test "$(grep -c '^BACKWARD_BENCH' benchmark.txt)" -eq 2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-backward-benchmark
+          path: benchmark.txt

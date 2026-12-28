@@ -1,0 +1,34 @@
+name: Native grounded reading evidence
+on:
+  pull_request:
+    paths:
+      - 'native-reference/src/reading.rs'
+      - 'native-reference/src/lib.rs'
+      - 'native-reference/src/bin/jarvis-lab.rs'
+      - 'native-reference/corpora/reading-ru-v1/**'
+      - '.github/workflows/native-reading-evidence.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - name: Test unseen synthetic stories and abstention
+        run: cargo +stable test --release --manifest-path native-reference/Cargo.toml reading::tests
+      - name: Evaluate separate train validation and held-out stories
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p reading-evidence-output
+          cargo +stable run --release --manifest-path native-reference/Cargo.toml --bin jarvis-lab -- reading-evidence | tee reading-evidence-output/report.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jarvis-reading-evidence-evaluation
+          path: reading-evidence-output/
+          if-no-files-found: warn
+          retention-days: 14

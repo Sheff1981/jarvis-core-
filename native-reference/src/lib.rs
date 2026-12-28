@@ -1,14 +1,29 @@
 #![forbid(unsafe_code)]
 pub mod tensor;
+pub mod parameters;
+pub mod initializer;
+pub mod memory_planner;
+pub mod sharded_storage;
+pub mod checkpoint;
+pub mod inference;
 pub mod storage;
 pub mod backend;
 pub mod transformer;
 pub mod language;
 pub mod tokenizer;
+pub mod corpus;
+pub mod reading;
 pub mod generation;
+pub mod memory;
 pub mod training;
 pub mod backward;
 const LIMIT: usize = 1 << 20;
+// Dense tensor cap accommodates the 32K vocabulary embedding and output head.
+// Per-operation work and caller memory budgets remain independent.
+const PARAMETER_LIMIT: usize = 32 << 20;
+// 16-token reference CPU windows with a 32K vocabulary (402M multiply-adds).
+// Allow a bounded 128-token, 32K-vocabulary projection on the 135M pilot.
+const DENSE_WORK_LIMIT: usize = 4096 * LIMIT;
 #[derive(Debug, PartialEq)]
 pub enum Error { Shape, Budget, NonFinite }
 #[derive(Debug, PartialEq)]

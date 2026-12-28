@@ -1,0 +1,26 @@
+name: JARVIS fundamental library staging
+on:
+  push:
+    branches: [feature/native-model-init]
+    paths:
+      - tools/acquire_fundamental_library.py
+      - tools/audit_fundamental_library.py
+      - .github/workflows/native-fundamental-library.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/acquire_fundamental_library.py "$RUNNER_TEMP/library"
+      - run: python3 tools/audit_fundamental_library.py "$RUNNER_TEMP/library" | tee "$RUNNER_TEMP/library/audit.json"
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fundamental-library-staging
+          path: ${{ runner.temp }}/library
+          retention-days: 7

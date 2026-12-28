@@ -1,0 +1,2 @@
+# Correction RU v1
+48 training and 12 held-out examples. Six templates: arithmetic correction, correct arithmetic recognition, contradiction, insufficient evidence, updated observation, preservation of correct answer. Shared templates with held-out entities and numbers. Run correction-validate CHECKPOINT. This is a supervised benchmark, not an autonomous verifier or calibrated confidence estimator.

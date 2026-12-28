@@ -1,0 +1,67 @@
+name: JARVIS full dialogue corpus wire audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/native-model-init]
+    paths: ['.github/workflows/native-dialogue-full-audit.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: jarvis-dialogue-mass-normalized-v1
+          run-id: 52174443424
+          github-token: ${{ github.token }}
+          path: normalized
+      - uses: actions/download-artifact@v4
+        with:
+          name: jarvis-135m-dialogue-resumed-208
+          run-id: 52170038896
+          github-token: ${{ github.token }}
+          path: tokenizer-source
+      - name: Build native dialogue reader
+        working-directory: native-reference
+        run: cargo build --release --bin jarvis-dialogue-audit
+      - name: Audit every staged record and assistant-only training target
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          for split in train validation test; do
+            frame="$RUNNER_TEMP/$split.jrvdlg"
+            python tools/dialogue_frame.py normalized "$split" "$frame" | tee "report/$split-conversion.txt"
+            ./native-reference/target/release/jarvis-dialogue-audit "$frame" tokenizer-source/vocab.jrvbpe 128 | tee "report/$split-native.txt"
+            rm "$frame"
+          done
+          python - <<'PY'
+          import json,re
+          from pathlib import Path
+          manifest=json.loads(Path("normalized/manifest.json").read_text())
+          assert sum(manifest["counts"][s] for s in ("train","validation","test"))==479384
+          results={}
+          for split in ("train","validation","test"):
+              text=Path(f"report/{split}-native.txt").read_text()
+              m=re.search(r"PASS dialogues=(\d+) windows=(\d+) assistant_targets=(\d+) approved=(\w+) vocab=(\d+)",text)
+              assert m,split
+              n,w,t,a,v=m.groups()
+              assert int(n)==manifest["counts"][split] and int(t)>0 and int(v)==32768
+              assert (a=="true")==manifest["training_approved"]
+              results[split]={"dialogues":int(n),"windows":int(w),"assistant_targets":int(t),"vocab":int(v),"training_approved":a=="true"}
+          Path("report/audit.json").write_text(json.dumps(results,indent=2))
+          print("FULL_DIALOGUE_AUDIT",json.dumps(results))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-full-dialogue-audit
+          path: report
+          if-no-files-found: error
+          retention-days: 7

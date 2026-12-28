@@ -1,0 +1,71 @@
+name: JARVIS 135M school replay and dialogue exam
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  resume:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: jarvis-135m-dialogue-resumed-208
+          run-id: 52170038896
+          github-token: ${{ github.token }}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: jarvis-school-replay-curriculum-v1
+          run-id: 52170583121
+          github-token: ${{ github.token }}
+          path: curriculum
+      - name: Verify school curriculum
+        run: |
+          python - <<'PY'
+          import hashlib,json,pathlib
+          p=pathlib.Path('curriculum')
+          m=json.loads((p/'manifest.json').read_text())
+          assert m['selected_rows']==160
+          assert hashlib.sha256((p/'supplement.tsv').read_bytes()).hexdigest()==m['supplement_sha256']
+          assert hashlib.sha256(pathlib.Path('native-reference/corpora/dialogue-ru-v2/validation.tsv').read_bytes()).hexdigest()==m['dialogue_validation_sha256']
+          PY
+      - name: Verify optimizer checkpoint and resume 64 updates
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd previous && sha256sum -c SHA256SUMS)
+          mkdir -p result
+          cargo run --release --manifest-path native-reference/Cargo.toml --bin jarvis-dialogue-pilot -- previous/vocab.jrvbpe native-reference/corpora/dialogue-ru-v2/train.tsv native-reference/corpora/dialogue-ru-v2/validation.tsv 64 result/trainer.jrvt previous/trainer.jrvt curriculum/supplement.tsv | tee result/training.txt
+          grep -q '^RESUME_FROM steps=208$' result/training.txt
+          grep -q '^PASS resumed_checkpoint steps=272 parameters=135285504$' result/training.txt
+          grep -Fxq 'REPLAY_COUNTS dialogue=48 supplement=16' result/training.txt
+          grep -q '^EXAM_RESULT ' result/training.txt
+          cp previous/vocab.jrvbpe result/
+          (cd result && sha256sum trainer.jrvt vocab.jrvbpe > SHA256SUMS)
+          printf 'state=experimental_trained_pilot\nparent_run=52170038896\nsteps=272\ncorpus=dialogue_ru_v2_plus_school_replay_v1\nexternal_staging_weights_trained=false\ncode_sha=%s\n' "$GITHUB_SHA" > result/manifest.txt
+      - name: Retention gate on unchanged validation corpus
+        run: |
+          python - <<'PY'
+          import re, pathlib, math
+          s=pathlib.Path('result/training.txt').read_text()
+          def metrics(label):
+              m=re.search(r'^'+label+r' loss=([^ ]+) accuracy=([^ ]+) tokens=(\d+)'+chr(36),s,re.M)
+              assert m, label
+              return float(m[1]),float(m[2]),int(m[3])
+          b,a=metrics('VALIDATION_BEFORE'),metrics('VALIDATION_AFTER')
+          assert b[2]==a[2] and all(math.isfinite(x) for x in (*b,*a))
+          passed=a[0]<=b[0]*1.05 and a[1]>=b[1]
+          pathlib.Path('result/retention.txt').write_text('retention='+('PASS' if passed else 'FAIL')+'\n')
+          print('RETENTION',b,a,passed)
+          assert passed, 'Candidate rejected: prior validation regressed'
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-135m-dialogue-resumed-272
+          path: result
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 1

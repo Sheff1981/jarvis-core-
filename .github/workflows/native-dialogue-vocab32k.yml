@@ -1,0 +1,46 @@
+name: JARVIS native Russian 32K vocabulary candidate
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/native-model-init]
+    paths:
+      - tools/dialogue_vocab.py
+      - native-reference/src/bin/jarvis-bpe-train.rs
+      - .github/workflows/native-dialogue-vocab32k.yml
+permissions:
+  actions: read
+  contents: read
+jobs:
+  vocabulary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: jarvis-dialogue-normalized-staging
+          run-id: 52142848776
+          github-token: ${{ github.token }}
+          path: normalized
+      - name: Extract frequencies from training split only
+        run: |
+          set -o pipefail
+          mkdir -p report
+          python tools/dialogue_vocab.py normalized "$RUNNER_TEMP/fragments.tsv" | tee report/fragments.txt
+      - name: Train and verify exact 32768-token native BPE
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --manifest-path native-reference/Cargo.toml --lib indexed_bpe_tests
+          cargo run --release --manifest-path native-reference/Cargo.toml --bin jarvis-bpe-train -- "$RUNNER_TEMP/fragments.tsv" 32768 report/vocab.jrvbpe | tee report/training.txt
+          sha256sum report/vocab.jrvbpe > report/SHA256SUMS
+          printf 'state=experimental_vocabulary_candidate\nsource_training_approved=false\nmodel_weights_trained=false\nsource_run=52142848776\ncode_sha=%s\n' "$GITHUB_SHA" > report/manifest.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-ru-vocab32k-candidate
+          path: report
+          if-no-files-found: error
+          retention-days: 7

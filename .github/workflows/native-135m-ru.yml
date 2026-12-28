@@ -1,0 +1,51 @@
+name: Native 135M RU 32K vocabulary acceptance
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/native-model-init]
+    paths:
+      - native-reference/src/parameters.rs
+      - native-reference/src/lib.rs
+      - native-reference/src/bin/jarvis-model.rs
+      - native-reference/tests/native_135m_update.rs
+      - .github/workflows/native-135m-ru.yml
+permissions:
+  contents: read
+jobs:
+  accept:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native regression suite
+        working-directory: native-reference
+        run: |
+          cargo test --release --lib
+          cargo test --release --bin jarvis-model
+      - name: Full size optimization smoke
+        working-directory: native-reference
+        run: cargo test --release --test native_135m_update -- --ignored --nocapture
+      - name: Initialize and verify wider vocabulary checkpoint
+        working-directory: native-reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --bin jarvis-model
+          out="$RUNNER_TEMP/jarvis-135m-ru"
+          mkdir "$out"
+          model="$out/model.jrvcp"
+          ./target/release/jarvis-model plan 135m-ru 1 | tee "$out/plan.txt"
+          grep -q 'parameters=135285504 weight_bytes=541142016 ' "$out/plan.txt"
+          ./target/release/jarvis-model init 135m-ru 1 "$model" 42 | tee "$out/init.txt"
+          ./target/release/jarvis-model verify 135m-ru 1 "$model" | tee "$out/verify.txt"
+          (
+            cd "$out"
+            sha256sum model.jrvcp > SHA256SUMS
+            printf 'state=initialized_untrained\nvocab=32768\nseed=42\ncode_sha=%s\n' "$GITHUB_SHA" > manifest.txt
+          )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-135m-ru-initialized-untrained
+          path: ${{ runner.temp }}/jarvis-135m-ru/
+          if-no-files-found: error
+          retention-days: 7

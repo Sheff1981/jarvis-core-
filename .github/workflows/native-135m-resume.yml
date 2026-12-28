@@ -1,0 +1,57 @@
+name: JARVIS 135M resume and dialogue exam
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/native-model-init]
+    paths: ['.github/workflows/native-135m-resume.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  resume:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: jarvis-135m-dialogue-resumed-144
+          run-id: 52165997441
+          github-token: ${{ github.token }}
+          path: previous
+      - name: Verify optimizer checkpoint and resume 64 updates
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd previous && sha256sum -c SHA256SUMS)
+          mkdir -p result
+          cargo run --release --manifest-path native-reference/Cargo.toml --bin jarvis-dialogue-pilot -- previous/vocab.jrvbpe native-reference/corpora/dialogue-ru-v2/train.tsv native-reference/corpora/dialogue-ru-v2/validation.tsv 64 result/trainer.jrvt previous/trainer.jrvt | tee result/training.txt
+          grep -q '^RESUME_FROM steps=144$' result/training.txt
+          grep -q '^PASS resumed_checkpoint steps=208 parameters=135285504$' result/training.txt
+          grep -q '^EXAM_RESULT ' result/training.txt
+          cp previous/vocab.jrvbpe result/
+          (cd result && sha256sum trainer.jrvt vocab.jrvbpe > SHA256SUMS)
+          printf 'state=experimental_trained_pilot\nparent_run=52165997441\nsteps=208\ncorpus=original_repository_dialogue_ru_v2\nexternal_staging_weights_trained=false\ncode_sha=%s\n' "$GITHUB_SHA" > result/manifest.txt
+      - name: Retention gate on unchanged validation corpus
+        run: |
+          python - <<'PY'
+          import re, pathlib, math
+          s=pathlib.Path('result/training.txt').read_text()
+          def metrics(label):
+              m=re.search(r'^'+label+r' loss=([^ ]+) accuracy=([^ ]+) tokens=(\d+)'+chr(36),s,re.M)
+              assert m, label
+              return float(m[1]),float(m[2]),int(m[3])
+          b,a=metrics('VALIDATION_BEFORE'),metrics('VALIDATION_AFTER')
+          assert b[2]==a[2] and all(math.isfinite(x) for x in (*b,*a))
+          passed=a[0]<=b[0]*1.05 and a[1]>=b[1]
+          pathlib.Path('result/retention.txt').write_text('retention='+('PASS' if passed else 'FAIL')+'\n')
+          print('RETENTION',b,a,passed)
+          assert passed, 'Candidate rejected: prior validation regressed'
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-135m-dialogue-resumed-208
+          path: result
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 1

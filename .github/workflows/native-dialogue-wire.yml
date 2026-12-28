@@ -1,0 +1,32 @@
+name: Native dialogue wire integration
+on:
+  push:
+    branches: [feature/native-model-init]
+    paths:
+      - tools/dialogue_frame.py
+      - native-reference/src/bin/jarvis-dialogue-audit.rs
+      - native-reference/src/corpus.rs
+      - .github/workflows/native-dialogue-wire.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir -p fixture
+          python - <<'PY'
+          import hashlib,json
+          from pathlib import Path
+          p=Path("fixture/train.jsonl")
+          row={"messages":[{"role":"user","content":"Привет, Джарвис!"},{"role":"assistant","content":"Здравствуйте, создатель."}],"training_approved":True}
+          p.write_text(json.dumps(row,ensure_ascii=False)+"\n",encoding="utf-8")
+          (p.parent/"manifest.json").write_text(json.dumps({"training_approved":True,"outputs":{p.name:{"sha256":hashlib.sha256(p.read_bytes()).hexdigest()}},"counts":{"train":1}}))
+          PY
+          python tools/dialogue_frame.py fixture train fixture/train.jrvdlg
+      - working-directory: native-reference
+        run: |
+          cargo test --release --bin jarvis-dialogue-audit
+          cargo run --release --bin jarvis-dialogue-audit -- ../fixture/train.jrvdlg - 16
