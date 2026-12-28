@@ -7,7 +7,7 @@ const SCRATCH:usize=4*1024*1024*1024;
 const CONTEXT:usize=128;
 const MAGIC:&[u8;8]=b"JRVTEXT1";
 fn bad(s:&str)->io::Error{io::Error::other(s)}
-fn model_error(e:jarvis_native_reference::Error)->io::Error{bad(&format!("{e:?}"))}
+fn model_error(e:impl std::fmt::Debug)->io::Error{bad(&format!("{e:?}"))}
 fn read_windows(tok:&ByteBpe,path:&str)->io::Result<Vec<TrainingWindow>>{
     if fs::metadata(path)?.len()>1024*1024{return Err(bad("Pilot input budget"));}
     let content=fs::read_to_string(path)?;

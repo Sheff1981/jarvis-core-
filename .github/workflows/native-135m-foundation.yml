@@ -2,7 +2,10 @@ name: Native 135M continued foundation pretraining
 on:
   push:
     branches: [feature/native-model-init]
-    paths: ['.github/workflows/native-135m-foundation.yml']
+    paths:
+      - '.github/workflows/native-135m-foundation.yml'
+      - 'native-reference/src/bin/jarvis-foundation.rs'
+      - 'tools/*foundation*.py'
   workflow_dispatch:
 permissions:
   contents: read
