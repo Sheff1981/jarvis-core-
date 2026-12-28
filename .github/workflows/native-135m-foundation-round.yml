@@ -1,0 +1,107 @@
+name: Native 135M foundation round
+on:
+  workflow_call:
+    inputs:
+      parent_artifact:
+        type: string
+        required: false
+        default: ''
+      parent_step:
+        type: string
+        required: false
+        default: ''
+    outputs:
+      step:
+        value: ${{ jobs.train.outputs.step }}
+      artifact:
+        value: ${{ jobs.train.outputs.artifact }}
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    concurrency:
+      group: jarvis-135m-mass-training
+      cancel-in-progress: false
+    outputs:
+      step: ${{ steps.training.outputs.step }}
+      artifact: ${{ steps.training.outputs.artifact }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve saved weights and language cursor
+        id: parent
+        env:
+          INPUT_ARTIFACT: ${{ inputs.parent_artifact }}
+          INPUT_STEP: ${{ inputs.parent_step }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$INPUT_ARTIFACT" ]]; then
+            python tools/resolve_foundation_parent.py "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_OUTPUT"
+          else
+            [[ "$INPUT_STEP" =~ ^[0-9]+$ ]]
+            [[ "$INPUT_ARTIFACT" == "jarvis-135m-foundation-$INPUT_STEP" ]]
+            printf 'step=%s\nrun=%s\nartifact=%s\nkind=foundation\n' "$INPUT_STEP" "$GITHUB_RUN_ID" "$INPUT_ARTIFACT" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.parent.outputs.artifact }}
+          run-id: ${{ steps.parent.outputs.run }}
+          github-token: ${{ github.token }}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: jarvis-foundation-wikipedia-ru-v1
+          path: foundation-corpus
+      - name: Verify the exact data and checkpoint; continue native weights
+        id: training
+        env:
+          START_STEP: ${{ steps.parent.outputs.step }}
+          PARENT_KIND: ${{ steps.parent.outputs.kind }}
+          PARENT_RUN: ${{ steps.parent.outputs.run }}
+          ROUND_STEPS: '120'
+        run: |
+          set -euo pipefail
+          (cd previous && sha256sum -c SHA256SUMS)
+          (cd foundation-corpus && sha256sum -c SHA256SUMS)
+          if [[ "$PARENT_KIND" == foundation ]]; then
+            cmp previous/dataset-SHA256SUMS foundation-corpus/SHA256SUMS
+            cp previous/foundation_cursor.txt cursor.txt
+          else
+            grep -Fxq 'retention=PASS' previous/retention.txt
+            printf '%s 8 0 0\n' "$START_STEP" > cursor.txt
+          fi
+          cargo build --release --manifest-path native-reference/Cargo.toml --bin jarvis-foundation
+          mkdir result
+          native-reference/target/release/jarvis-foundation previous/vocab.jrvbpe foundation-corpus/train.jrvtext foundation-corpus/validation.jrvtext previous/trainer.jrvt cursor.txt result "$ROUND_STEPS" native-reference/corpora/dialogue-ru-v2/train.tsv native-reference/corpora/dialogue-ru-v2/validation.tsv | tee result/training.txt
+          read -r end offset index replay < result/foundation_cursor.txt
+          test "$end" = "$((START_STEP+ROUND_STEPS))"
+          cp previous/vocab.jrvbpe result/
+          cp foundation-corpus/SHA256SUMS result/dataset-SHA256SUMS
+          cp foundation-corpus/manifest.json result/dataset-manifest.json
+          python tools/foundation_report.py result "$START_STEP" "$PARENT_RUN" "$ROUND_STEPS" previous
+          (cd result && sha256sum trainer.jrvt vocab.jrvbpe foundation_cursor.txt training.txt dataset-SHA256SUMS dataset-manifest.json manifest.txt foundation.json > SHA256SUMS)
+          echo "step=$end" >> "$GITHUB_OUTPUT"
+          echo "artifact=jarvis-135m-foundation-$end" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-135m-foundation-${{ steps.training.outputs.step }}
+          path: result
+          retention-days: 7
+          compression-level: 1
+          if-no-files-found: error
+      - name: Record continuation marker only after complete artifact
+        run: |
+          set -euo pipefail
+          mkdir foundation-marker
+          cp result/manifest.txt result/foundation.json foundation-marker/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-foundation-saved-${{ steps.training.outputs.step }}
+          path: foundation-marker
+          retention-days: 90

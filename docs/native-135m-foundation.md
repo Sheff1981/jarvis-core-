@@ -15,8 +15,8 @@ No source text is committed or publicly released by this workflow.
 
 The Rust trainer predicts all next tokens in each article, using BOS once and
 EOS only at the end of the article. Windows of 128 inputs advance without
-skipping or duplicating targets. 36 fresh text windows and four dialogue
-replay windows per 40 updates are intended to reduce dialogue regression.
+skipping or duplicating targets. 108 fresh text windows and 12 dialogue
+replay windows per 120 updates are intended to reduce dialogue regression.
 Held-out text loss/perplexity and dialogue loss/accuracy/exact generations
 are reported separately. An experimental checkpoint is saved even if the
 dialogue score worsens so we can investigate foundation progress without
@@ -26,5 +26,10 @@ the production dialogue chain by the foundation workflow.
 A fresh run resolves the most recent saved foundation artifact, verifies its
 checksums and requires identical source frames and index. It refuses to reset
 upon expiration of the latest artifact. Permanent archive restoration must
-be configured before expiry. The workflow currently probes one 40-update block
-and does not automatically launch unlimited recurring jobs.
+be configured before expiry. The workflow runs eight sequential 120-update jobs (960 updates total), each
+with a 330-minute limit and an archived checkpoint. Each subsequent job consumes
+the preceding job's exact saved artifact. On interruption a new campaign resumes
+from the greatest saved marker, keeping completed rounds. First-shard data is
+reconstructed and compared byte-for-byte before continuation. GitHub-hosted
+compute and repository storage limits apply. This is a bounded development and
+training-validation campaign, not an unlimited self-relaunching service.
