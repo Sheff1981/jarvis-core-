@@ -218,6 +218,15 @@ impl FullModelTrainer{
     pub fn config(&self)->ModelConfig{self.config}
     pub fn optimizer_config(&self)->AdamWConfig{self.optimizer_config}
 
+    /// Change the update rate without resetting weights, moments or step counters.
+    pub fn set_learning_rate(&mut self, learning_rate:f64)->Result<(),Error>{
+        let config=AdamWConfig{learning_rate,..self.optimizer_config};
+        config.validate()?;
+        self.optimizer_config=config;
+        for opt in &mut self.optimizers{opt.config.learning_rate=learning_rate;}
+        Ok(())
+    }
+
     /// Extend the context limit without resetting learned weights or AdamW moments.
     /// Actual forward/backward allocations remain subject to caller budgets.
     pub fn extend_context(&mut self, max_context:usize)->Result<(),Error>{
@@ -808,6 +817,24 @@ mod tests{
         FullModelTrainer::new(full_cfg(),p,AdamWConfig{learning_rate:0.025,clip_norm:Some(1.0),..config()},FULL_BUDGET).unwrap()
     }
 
+    #[test] fn learning_rate_change_preserves_optimizer_state(){
+        let mut trainer=corpus_model(16);
+        trainer.step(&[1,2],&[Some(2),Some(3)],FULL_BUDGET).unwrap();
+        let snapshot=full_snapshot(&trainer);
+        let steps=trainer.steps();
+        assert!(trainer.set_learning_rate(f64::NAN).is_err());
+        assert_eq!(trainer.optimizer_config().learning_rate,0.025);
+        trainer.set_learning_rate(0.0125).unwrap();
+        assert_eq!(trainer.optimizer_config().learning_rate,0.0125);
+        assert!(trainer.optimizers.iter().all(|o|o.config.learning_rate==0.0125));
+        assert_eq!(trainer.steps(),steps);
+        assert_eq!(full_snapshot(&trainer),snapshot);
+        let bytes=trainer.checkpoint_bytes(FULL_BUDGET).unwrap();
+        let restored=FullModelTrainer::from_checkpoint(&bytes,FULL_BUDGET).unwrap();
+        assert_eq!(restored.optimizer_config().learning_rate,0.0125);
+        assert_eq!(full_snapshot(&restored),snapshot);
+    }
+
     #[test] fn corpus_windows_and_no_cross_document_targets(){
         use crate::tokenizer::{ByteBpe,BOS,EOS};
         use corpus::{Corpus,CorpusLimits,CorpusError};
@@ -1232,3 +1259,4 @@ mod schedule_tests{
         assert!(LearningRateSchedule{warmup_steps:6,..s}.rate(1).is_err());
     }
 }
+

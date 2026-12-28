@@ -93,11 +93,40 @@ impl<R: Read+Seek> FrameStream<R> {
         Ok(Some(w))
     }
 }
+fn replay_period_and_scale(period:&str,scale:&str,steps:usize)->io::Result<(usize,f64)>{
+    let period:usize=period.parse().map_err(|_|bad("Invalid replay period"))?;
+    let scale:f64=scale.parse().map_err(|_|bad("Invalid learning rate scale"))?;
+    if ![2,4,8].contains(&period)||steps%period!=0||!scale.is_finite()||scale<=0.||scale>1.{return Err(bad("Invalid recovery policy"));}
+    Ok((period,scale))
+}
+fn is_replay(i:usize,period:usize)->bool{(i+1)%period!=0}
+fn exam(trainer:&FullModelTrainer,tok:&ByteBpe,validation:&str,prefix:&str)->io::Result<()>{
+    // Unseen prompts; generated tokens only, no retrieval or canned answers.
+    let mut exact=0;
+    let mut tested=0;
+    for line in fs::read_to_string(validation)?.lines().filter(|s|!s.trim().is_empty()).take(6){
+        let (question,expected)=line.split_once('\t').ok_or_else(||bad("Exam TSV"))?;
+        let mut answer=String::new();
+        let prompt=jarvis_native_reference::generation::dialogue_prompt(tok,"",&[],question,CONTEXT).map_err(model_error)?;
+        let available=CONTEXT.checked_sub(prompt.len()).filter(|&n|n>0).ok_or_else(||bad("Exam prompt fills context"))?;
+        println!("{prefix}_CONTEXT prompt_tokens={} available_output={}",prompt.len(),available);
+        let result=trainer.with_model(|m|stream_dialogue(m,&CpuReference,tok,"",&[],question,
+            TextConfig{sampling:Sampling{temperature:0.,top_k:1,top_p:1.,seed:42},max_new_tokens:available.min(64),budget:SCRATCH,max_output_bytes:4096},
+            &std::sync::atomic::AtomicBool::new(false),|s|{answer.push_str(s);Ok(())}));
+        let pass=result.is_ok()&&answer.trim()==expected.trim();
+        tested+=1;exact+=usize::from(pass);
+        println!("{prefix} question={question:?} generated={answer:?} expected={expected:?} exact={pass} status={:?}",result.as_ref().map(|(g,_)|g.stop));
+    }
+    println!("{prefix}_RESULT exact={exact} total={tested}");
+
+    Ok(())
+}
 fn run()->io::Result<()>{
     let a:Vec<_>=std::env::args().collect();
     if a.len()!=11{return Err(bad("usage: jarvis-dialogue-mass VOCAB REPLAY_TSV VALID_TSV TRAIN_FRAME VALID_FRAME STEPS CHECKPOINT_IN OUTPUT_DIR CURSOR EXPERIMENTAL_AUTHORIZATION"));}
     let steps:usize=a[6].parse().map_err(|_|bad("Invalid steps"))?;
     if !(4..=1024).contains(&steps)||steps%4!=0{return Err(bad("Steps must be a multiple of four, 4..1024"));}
+    let (period,scale)=replay_period_and_scale(&std::env::var("JARVIS_REPLAY_PERIOD").unwrap_or_else(|_|"2".into()),&std::env::var("JARVIS_LR_SCALE").unwrap_or_else(|_|"1".into()),steps)?;
     let allow=a[10]=="creator-authorized-experimental-training";
     if fs::metadata(&a[1])?.len()>16*1024*1024{return Err(bad("Vocabulary budget"));}
     let tok=ByteBpe::from_artifact(&fs::read(&a[1])?).map_err(model_error)?;
@@ -122,10 +151,15 @@ fn run()->io::Result<()>{
     let ext_before=evaluate(&t,&external_valid)?;
     println!("VALIDATION_BEFORE loss={} accuracy={} tokens={}",before.0,before.1,before.2);
     println!("CORPUS_VALIDATION_BEFORE loss={} accuracy={} tokens={} windows={}",ext_before.0,ext_before.1,ext_before.2,external_valid.len());
+    exam(&t,&tok,&a[3],"EXAM_BEFORE")?;
+    let base_lr=t.optimizer_config().learning_rate;
+    let effective_lr=base_lr*scale;
+    t.set_learning_rate(effective_lr).map_err(model_error)?;
+    println!("TRAIN_POLICY replay_period={period} lr_scale={scale} base_lr={base_lr} effective_lr={effective_lr}");
     let(mut old_steps,mut new_steps,mut all_targets,mut mass_targets,mut all_input)=(0usize,0usize,0usize,0usize,0usize);
     for i in 0..steps{
-        let (w,source)=if i%2==0{
-            let index=((start_step as u128/2+old_steps as u128)%train.len() as u128) as usize;
+        let (w,source)=if is_replay(i,period){
+            let index=((start_step as u128*(period as u128-1)/period as u128+old_steps as u128)%train.len() as u128) as usize;
             old_steps+=1;(&train[index],"replay")
         }else{
             // The owned window outlives this iteration and does not retain previous batches.
@@ -147,6 +181,8 @@ fn run()->io::Result<()>{
     if t.steps()!=start_step+steps as u64||mass_targets==0||!after.0.is_finite()||!ext_after.0.is_finite(){return Err(bad("Invalid training result"));}
     println!("MASS_COUNTS replay_updates={old_steps} corpus_updates={new_steps} frames_touched={} supervised_targets={all_targets} corpus_targets={mass_targets} input_tokens={all_input}",stream.records);
     let (offset,consumed)=stream.cursor();
+    // Persist the original base rate; each subsequent round applies its explicit policy.
+    t.set_learning_rate(base_lr).map_err(model_error)?;
     let output=out.join("trainer.jrvt");
     t.save_checkpoint(&output,STATE).map_err(|e|bad(&format!("Checkpoint save: {e:?}")))?;
     drop(t);
@@ -154,23 +190,7 @@ fn run()->io::Result<()>{
     if restored.steps()!=start_step+steps as u64||restored.parameter_count()!=135285504{return Err(bad("Checkpoint mismatch"));}
     fs::write(out.join("cursor.txt"),format!("{} {offset} {consumed}\n",restored.steps()))?;
     println!("PASS resumed_checkpoint steps={} parameters={}",restored.steps(),restored.parameter_count());
-    // Unseen prompts; generated tokens only, no retrieval or canned answers.
-    let mut exact=0;
-    let mut tested=0;
-    for line in fs::read_to_string(&a[3])?.lines().filter(|s|!s.trim().is_empty()).take(6){
-        let (question,expected)=line.split_once('\t').ok_or_else(||bad("Exam TSV"))?;
-        let mut answer=String::new();
-        let prompt=jarvis_native_reference::generation::dialogue_prompt(&tok,"",&[],question,CONTEXT).map_err(model_error)?;
-        let available=CONTEXT.checked_sub(prompt.len()).filter(|&n|n>0).ok_or_else(||bad("Exam prompt fills context"))?;
-        println!("EXAM_CONTEXT prompt_tokens={} available_output={}",prompt.len(),available);
-        let result=restored.with_model(|m|stream_dialogue(m,&CpuReference,&tok,"",&[],question,
-            TextConfig{sampling:Sampling{temperature:0.,top_k:1,top_p:1.,seed:42},max_new_tokens:available.min(64),budget:SCRATCH,max_output_bytes:4096},
-            &std::sync::atomic::AtomicBool::new(false),|s|{answer.push_str(s);Ok(())}));
-        let pass=result.is_ok()&&answer.trim()==expected.trim();
-        tested+=1;exact+=usize::from(pass);
-        println!("EXAM question={question:?} generated={answer:?} expected={expected:?} exact={pass} status={:?}",result.as_ref().map(|(g,_)|g.stop));
-    }
-    println!("EXAM_RESULT exact={exact} total={tested}");
+    exam(&restored,&tok,&a[3],"EXAM")?;
 
     Ok(())
 }
@@ -186,6 +206,15 @@ mod tests{
             for (role,text) in [(1,u),(2,a)]{b.push(role);b.extend((text.len() as u32).to_le_bytes());b.extend(text.as_bytes());}
         }
         b.extend(0u32.to_le_bytes());b
+    }
+    #[test]fn recovery_policy_is_bounded_and_keeps_new_material(){
+        for (period,expected) in [(2,16),(4,24),(8,28)]{
+            assert_eq!(replay_period_and_scale(&period.to_string(),"0.5",32).unwrap(),(period,0.5));
+            assert_eq!((0..32).filter(|i|is_replay(*i,period)).count(),expected);
+        }
+        assert!(replay_period_and_scale("1","1",32).is_err());
+        assert!(replay_period_and_scale("8","1",4).is_err());
+        assert!(replay_period_and_scale("4","NaN",32).is_err());
     }
     #[test]fn resume_exactly_and_approval(){
         let t=ByteBpe::new(&[]).unwrap();let b=frame();
@@ -203,3 +232,4 @@ mod tests{
         }
     }
 }
+

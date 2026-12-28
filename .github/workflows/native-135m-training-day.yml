@@ -11,42 +11,56 @@ concurrency:
   group: jarvis-135m-mass-training
   cancel-in-progress: false
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      step: ${{ steps.parent.outputs.step }}
+      run: ${{ steps.parent.outputs.run }}
+      artifact: ${{ steps.parent.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test recovery and select latest accepted parent
+        id: parent
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -m unittest discover -s tools -p test_train_135m_recovery.py
+          python tools/train_135m_recovery.py resolve --repo "$GITHUB_REPOSITORY" --current-run "$GITHUB_RUN_ID" --output "$GITHUB_OUTPUT"
   round1:
+    needs: plan
     uses: ./.github/workflows/native-135m-training-round.yml
     with:
-      parent_artifact: jarvis-135m-mass-candidate-336
-      parent_run: 52189369965
-      start_step: 336
-      end_step: 368
+      parent_artifact: ${{ needs.plan.outputs.artifact }}
+      parent_run: ${{ fromJSON(needs.plan.outputs.run) }}
+      start_step: ${{ fromJSON(needs.plan.outputs.step) }}
       updates: 32
       external_parent: true
   round2:
     needs: round1
     uses: ./.github/workflows/native-135m-training-round.yml
     with:
-      parent_artifact: jarvis-135m-mass-candidate-368
+      parent_artifact: ${{ needs.round1.outputs.artifact }}
       parent_run: 0
-      start_step: 368
-      end_step: 400
+      start_step: ${{ fromJSON(needs.round1.outputs.step) }}
       updates: 32
       external_parent: false
   round3:
     needs: round2
     uses: ./.github/workflows/native-135m-training-round.yml
     with:
-      parent_artifact: jarvis-135m-mass-candidate-400
+      parent_artifact: ${{ needs.round2.outputs.artifact }}
       parent_run: 0
-      start_step: 400
-      end_step: 432
+      start_step: ${{ fromJSON(needs.round2.outputs.step) }}
       updates: 32
       external_parent: false
   round4:
     needs: round3
     uses: ./.github/workflows/native-135m-training-round.yml
     with:
-      parent_artifact: jarvis-135m-mass-candidate-432
+      parent_artifact: ${{ needs.round3.outputs.artifact }}
       parent_run: 0
-      start_step: 432
-      end_step: 464
+      start_step: ${{ fromJSON(needs.round3.outputs.step) }}
       updates: 32
       external_parent: false

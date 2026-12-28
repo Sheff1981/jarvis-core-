@@ -1,0 +1,13 @@
+# 135M adaptive training recovery
+
+Branch `feature/native-model-init`, existing sequential training workflow. Seed is the accepted step 336 from run 52189369965. The planner selects the highest recorded accepted step from prior completed training-day runs, including partial successes; a missing/expired newest accepted artifact fails closed and requires restoration from the nonpublic archive, never silent fallback to older weights.
+
+Each round trains 32 optimizer updates. All attempts resume the same SHA256-verified parent trainer (weights, AdamW moments, step count), tokenizer and streaming cursor. First: 24 replay + 8 corpus updates at half the original rate. Second: same split at one quarter rate. Third: 28 replay + 4 corpus updates at one eighth rate. The checkpoint stores the original base rate (the next round explicitly chooses a scale), with the resulting updated moments. Counts refer to optimizer updates, not equal token counts. Real replay/corpus supervised target counts are logged.
+
+The gate checks equal validation token counts, finite metrics, old and corpus loss not increasing by more than 5%, both token accuracies not decreasing, cumulative loss/accuracy checked against the first accepted chain baseline, six exam questions before and after, and every previously correct exact answer remaining correct. A quality failure keeps logs and discards the candidate before reloading the same parent; a technical failure stops. After three rejected attempts, the chain stops with no candidate promoted. The gate uses the existing small validation sets (54 old tokens, eight external windows); it is not evidence of broad generalization.
+
+One successful candidate is promoted after checksums are generated. Its marker is uploaded before the weight archive so interrupted uploads fail closed. Accepted names remain compatible with the existing scheduled archive workflow in `jarvis-models`. Rejected diagnostics are stored separately. No public release is created by the training workflow.
+
+Four successful rounds can run automatically without intervention (up to 128 accepted updates), or stop safely on failure. Push of this workflow on the feature branch starts it. GitHub schedules/dispatch require a default-branch workflow; no change to main or external scheduler is introduced. The permanent model archive is independent; the training round currently reads Actions artifacts, and archived weight restoration requires a separate authorized restoration path before artifacts expire.
+
+Tests: `python -m unittest discover -s tools -p test_train_135m_recovery.py`, native Rust policy and optimizer rate state tests, and existing dialogue cursor tests are required before training.
