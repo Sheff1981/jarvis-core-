@@ -4,13 +4,13 @@ import unittest
 from train_135m_recovery import choose_parent, gate, recover
 
 
-def log(period=4, old_loss=1.0, old_accuracy=0.8, corpus_accuracy=0.4, lost=False):
+def log(period=4, old_loss=1.0, old_accuracy=0.8, corpus_accuracy=0.4, lost=False, updates=32, start=336):
     lines = ["VALIDATION_BEFORE loss=1.0 accuracy=0.8 tokens=54",
              f"VALIDATION_AFTER loss={old_loss} accuracy={old_accuracy} tokens=54",
              "CORPUS_VALIDATION_BEFORE loss=4 accuracy=0.4 tokens=369 windows=8",
              f"CORPUS_VALIDATION_AFTER loss=4 accuracy={corpus_accuracy} tokens=369 windows=8",
-             f"MASS_COUNTS replay_updates={32-32//period} corpus_updates={32//period} frames_touched=2 supervised_targets=200 corpus_targets=120 input_tokens=500",
-             "PASS resumed_checkpoint steps=368 parameters=135285504"]
+             f"MASS_COUNTS replay_updates={updates-updates//period} corpus_updates={updates//period} frames_touched=2 supervised_targets=200 corpus_targets=120 input_tokens=500",
+             f"PASS resumed_checkpoint steps={start+updates} parameters=135285504"]
     for prefix in ("EXAM_BEFORE", "EXAM"):
         flags = [True, True, True, True, False, False]
         if lost and prefix == "EXAM":
@@ -46,39 +46,54 @@ class RecoveryTests(unittest.TestCase):
             parent = root / "parent"
             parent.write_text("unchanged")
             seen = []
-            def attempt(i, period, scale):
+            def attempt(i, size, period, scale):
                 self.assertEqual(parent.read_text(), "unchanged")
-                seen.append((i, period, scale))
+                seen.append((i, size, period, scale))
                 output = root / f"candidate-{i}"
                 output.mkdir()
                 (output / "weights").write_text("candidate")
-                return output, log(period, old_loss=1.07 if i == 1 else 1)
-            accepted, info = recover(336, 32, attempt, root / "diag")
-            self.assertEqual(seen, [(1, 4, .5), (2, 4, .25)])
+                return output, log(period, old_loss=1.07 if i == 1 else 1, updates=size)
+            accepted, info = recover(336, 16, attempt, root / "diag")
+            self.assertEqual(seen, [(1, 16, 4, .125), (2, 8, 4, .0625)])
             self.assertEqual(info["attempt"], 2)
+            self.assertEqual(info["end_step"], 344)
+            self.assertEqual(info["updates"], 8)
             self.assertTrue(accepted.exists())
             self.assertFalse((root / "candidate-1").exists())
 
     def test_all_rejections_stop_and_discard_candidates(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            def attempt(i, period, scale):
+            def attempt(i, size, period, scale):
                 output = root / f"candidate-{i}"
                 output.mkdir()
-                return output, log(period, old_loss=1.07)
+                return output, log(period, old_loss=1.07, updates=size)
             with self.assertRaises(RuntimeError):
-                recover(336, 32, attempt, root / "diag")
-            self.assertEqual(len(list((root / "diag").glob("*.json"))), 3)
+                recover(336, 16, attempt, root / "diag")
+            self.assertEqual(len(list((root / "diag").glob("*.json"))), 4)
             self.assertFalse(list(root.glob("candidate-*")))
+
+    def test_shortest_fallback_and_new_cursor_step(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def attempt(i, size, period, scale):
+                output = root / f"candidate-{i}"
+                output.mkdir()
+                return output, log(period, lost=i < 4, updates=size, start=400)
+            accepted, info = recover(400, 16, attempt, root / "diag")
+            self.assertEqual(info["attempt"], 4)
+            self.assertEqual(info["end_step"], 404)
+            self.assertEqual(info["corpus_updates"], 2)
+            self.assertEqual(list(root.glob("candidate-*")), [accepted])
 
     def test_technical_error_does_not_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             seen = []
-            def attempt(i, period, scale):
+            def attempt(i, size, period, scale):
                 seen.append(i)
                 raise OSError("bad checkpoint")
             with self.assertRaises(OSError):
-                recover(336, 32, attempt, Path(tmp) / "diag")
+                recover(336, 16, attempt, Path(tmp) / "diag")
             self.assertEqual(seen, [1])
 
     def test_resume_only_accepted_and_no_silent_rollback(self):

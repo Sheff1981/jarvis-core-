@@ -13,7 +13,7 @@ import re
 import shutil
 import subprocess
 
-POLICIES = ((4, 0.5), (4, 0.25), (8, 0.125))
+POLICIES = ((16, 4, 0.125), (8, 4, 0.0625), (4, 4, 0.03125), (4, 2, 0.015625))
 PARAMETERS = 135285504
 
 
@@ -130,11 +130,13 @@ def resolve(repo, current_run, output):
 def recover(start, updates, attempt_fn, diagnostics, anchor=None):
     """The callback must load the same original parent for every attempt."""
     diagnostics.mkdir()
-    for attempt, (period, scale) in enumerate(POLICIES, 1):
-        print(f"RECOVERY_ATTEMPT {attempt}/{len(POLICIES)} period={period} scale={scale}", flush=True)
-        output, log = attempt_fn(attempt, period, scale)
-        info = gate(log, start, updates, period, anchor)
-        info.update(attempt=attempt, replay_period=period, lr_scale=scale)
+    if updates != 16:
+        raise ValueError("Invalid adaptive round budget")
+    for attempt, (size, period, scale) in enumerate(POLICIES, 1):
+        print(f"RECOVERY_ATTEMPT {attempt}/{len(POLICIES)} updates={size} period={period} scale={scale}", flush=True)
+        output, log = attempt_fn(attempt, size, period, scale)
+        info = gate(log, start, size, period, anchor)
+        info.update(attempt=attempt, updates=size, end_step=start+size, replay_period=period, lr_scale=scale)
         (diagnostics / f"attempt-{attempt}.json").write_text(json.dumps(info, indent=2) + "\n")
         print("RETENTION", json.dumps(info), flush=True)
         if info["passed"]:
@@ -144,7 +146,7 @@ def recover(start, updates, attempt_fn, diagnostics, anchor=None):
 
 
 def train(start, updates, parent_run, parent_artifact):
-    if updates != 32 or start < 336 or parent_artifact != f"jarvis-135m-mass-candidate-{start}":
+    if updates != 16 or start < 336 or parent_artifact != f"jarvis-135m-mass-candidate-{start}":
         raise ValueError("Invalid training round")
     parent = Path("previous")
     if Path("result").exists() or Path("diagnostics").exists():
@@ -152,7 +154,7 @@ def train(start, updates, parent_run, parent_artifact):
     diagnostics = Path("diagnostics")
     frame_names = ("train.jrvdlg", "validation.jrvdlg")
 
-    def attempt_fn(attempt, period, scale):
+    def attempt_fn(attempt, size, period, scale):
         subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=parent, check=True)
         candidate = Path(f"attempt-{attempt}")
         candidate.mkdir()
@@ -160,7 +162,7 @@ def train(start, updates, parent_run, parent_artifact):
         env = dict(os.environ, JARVIS_REPLAY_PERIOD=str(period), JARVIS_LR_SCALE=str(scale))
         command = ["native-reference/target/release/jarvis-dialogue-mass", str(parent / "vocab.jrvbpe"),
                    "native-reference/corpora/dialogue-ru-v2/train.tsv", "native-reference/corpora/dialogue-ru-v2/validation.tsv",
-                   *frame_names, str(updates), str(parent / "trainer.jrvt"), str(candidate),
+                   *frame_names, str(size), str(parent / "trainer.jrvt"), str(candidate),
                    str(parent / "cursor.txt"), "creator-authorized-experimental-training"]
         with log_path.open("w") as log:
             process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -170,7 +172,7 @@ def train(start, updates, parent_run, parent_artifact):
                 log.write(line)
             if process.wait():
                 raise RuntimeError(f"Trainer technical failure: attempt {attempt}")
-        if (candidate / "cursor.txt").read_text().split()[0] != str(start + updates) or not (candidate / "trainer.jrvt").stat().st_size:
+        if (candidate / "cursor.txt").read_text().split()[0] != str(start + size) or not (candidate / "trainer.jrvt").stat().st_size:
             raise ValueError("Invalid produced checkpoint")
         return candidate, log_path.read_text()
 
@@ -193,13 +195,14 @@ def train(start, updates, parent_run, parent_artifact):
     shutil.copyfile(diagnostics / f"attempt-{info['attempt']}.json", result / "retention.json")
     (result / "manifest.txt").write_text(
         f"state=experimental_candidate\nrun_id={os.environ['GITHUB_RUN_ID']}\nparent_run={parent_run}\n"
-        f"parent_artifact={parent_artifact}\ncorpus_run=52174443424\nsteps={start+updates}\n"
+        f"parent_artifact={parent_artifact}\ncorpus_run=52174443424\nsteps={info['end_step']}\n" 
+        f"accepted_updates={info['updates']}\n"
         f"replay_period={info['replay_period']}\nlr_scale={info['lr_scale']}\n"
         f"external_staging_weights_trained=true\ncode_sha={os.environ['GITHUB_SHA']}\n")
     write_checksums(result, ["trainer.jrvt", "vocab.jrvbpe", "cursor.txt", "dataset-manifest.json",
                              "FRAME_SHA256SUMS", "DATASET_SHA256SUMS", "manifest.txt", "retention.txt",
                              "training.txt", "retention.json"])
-    print(f"ACCEPTED step={start+updates}", flush=True)
+    print(f"ACCEPTED step={info['end_step']}", flush=True)
 
 
 if __name__ == "__main__":

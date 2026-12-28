@@ -100,7 +100,13 @@ jobs:
           python tools/train_135m_recovery.py train --start "$START_STEP" --updates "$UPDATES" --parent-run "$PARENT_RUN" --parent-artifact "$PARENT_ARTIFACT"
           (cd result && sha256sum -c SHA256SUMS)
           grep -Fxq 'retention=PASS' result/retention.txt
-          end=$((START_STEP + UPDATES))
+          end=$(sed -n 's/^steps=//p' result/manifest.txt)
+          [[ "$end" =~ ^[0-9]+$ ]]
+          delta=$((end - START_STEP))
+          [[ "$delta" == 4 || "$delta" == 8 || "$delta" == 16 ]]
+          test "$delta" -le "$UPDATES"
+          read -r cursor_step offset consumed < result/cursor.txt
+          test "$cursor_step" = "$end"
           echo "step=$end" >> "$GITHUB_OUTPUT"
           echo "artifact=jarvis-135m-mass-candidate-$end" >> "$GITHUB_OUTPUT"
       - name: Keep per-attempt diagnostics (including rejected rounds)
