@@ -247,13 +247,17 @@ impl FullModelTrainer{
     /// Any failure preserves every weight, moment and step counter.
     pub fn step(&mut self,ids:&[usize],targets:&[Option<usize>],budget:usize)->Result<FullStep,Error>{
         if self.elements.checked_mul(4).ok_or(Error::Budget)?>budget{return Err(Error::Budget);}
+        let profile=std::env::var_os("JARVIS_PROFILE_STEP").is_some();
+        let total=std::time::Instant::now();
         let grad=self.with_model(|model|model.loss_backward(ids,targets,budget))?;
+        let model_time=total.elapsed();
         let mut tensors=Vec::new();
         tensors.try_reserve_exact(self.weights.len()).map_err(|_|Error::Budget)?;
         tensors.push(&grad.embedding);
         for layer in &grad.blocks{tensors.extend(layer.tensors());}
         tensors.extend([&grad.final_norm,&grad.head]);
         let (gradient_norm,gradient_scale)=self.apply_gradients(&tensors,budget)?;
+        if profile { eprintln!("STEP_PROFILE step={} model_s={:.9} total_s={:.9}",self.steps,model_time.as_secs_f64(),total.elapsed().as_secs_f64()); }
         Ok(FullStep{metrics:grad.metrics,step:self.steps,gradient_norm,gradient_scale})
     }
 
@@ -299,12 +303,15 @@ impl FullModelTrainer{
 
     fn apply_gradients(&mut self,gradients:&[&Tensor],budget:usize)->Result<(f64,f64),Error>{
         if gradients.len()!=self.weights.len(){return Err(Error::Shape);}
+        let profile=std::env::var_os("JARVIS_PROFILE_STEP").is_some();
+        let timer=std::time::Instant::now();
         let mut sum=0.0;
         for (w,g) in self.weights.iter().zip(gradients){
             if w.shape()!=g.shape(){return Err(Error::Shape);}
             for &x in f32_values(g)?{sum+=(x as f64).powi(2);}
         }
         let norm=sum.sqrt();
+        let norm_time=timer.elapsed();
         if !norm.is_finite(){return Err(Error::NonFinite);}
         let scale=self.optimizer_config.clip_norm.map_or(1.0,|cap|if norm>cap{cap/norm}else{1.0});
         // Only gradient payload is live scratch here. First verify every candidate
@@ -324,6 +331,7 @@ impl FullModelTrainer{
                 if !m.is_finite() || !v.is_finite() || !next.is_finite(){return Err(Error::NonFinite);}
             }
         }
+        let preflight_time=timer.elapsed();
         // All shapes, indices, arithmetic and step counters were verified above.
         // No allocations or recoverable errors during commit.
         for ((w,opt),g) in self.weights.iter_mut().zip(&mut self.optimizers).zip(gradients){
@@ -339,6 +347,7 @@ impl FullModelTrainer{
             opt.step=next_step;
         }
         self.steps=next_step;
+        if profile { eprintln!("ADAMW_PROFILE step={} norm_s={:.9} preflight_s={:.9} commit_s={:.9}",self.steps,norm_time.as_secs_f64(),(preflight_time-norm_time).as_secs_f64(),(timer.elapsed()-preflight_time).as_secs_f64()); }
         Ok((norm,scale))
     }
 }
