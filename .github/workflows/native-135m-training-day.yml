@@ -17,36 +17,36 @@ jobs:
       parent_artifact: jarvis-135m-mass-candidate-336
       parent_run: 52189369965
       start_step: 336
-      end_step: 432
-      updates: 96
+      end_step: 368
+      updates: 32
       external_parent: true
   round2:
     needs: round1
     uses: ./.github/workflows/native-135m-training-round.yml
     with:
-      parent_artifact: jarvis-135m-mass-candidate-432
+      parent_artifact: jarvis-135m-mass-candidate-368
       parent_run: 0
-      start_step: 432
-      end_step: 528
-      updates: 96
+      start_step: 368
+      end_step: 400
+      updates: 32
       external_parent: false
   round3:
     needs: round2
     uses: ./.github/workflows/native-135m-training-round.yml
     with:
-      parent_artifact: jarvis-135m-mass-candidate-528
+      parent_artifact: jarvis-135m-mass-candidate-400
       parent_run: 0
-      start_step: 528
-      end_step: 624
-      updates: 96
+      start_step: 400
+      end_step: 432
+      updates: 32
       external_parent: false
   round4:
     needs: round3
     uses: ./.github/workflows/native-135m-training-round.yml
     with:
-      parent_artifact: jarvis-135m-mass-candidate-624
+      parent_artifact: jarvis-135m-mass-candidate-432
       parent_run: 0
-      start_step: 624
-      end_step: 720
-      updates: 96
+      start_step: 432
+      end_step: 464
+      updates: 32
       external_parent: false
