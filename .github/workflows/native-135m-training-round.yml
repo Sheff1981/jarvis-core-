@@ -40,7 +40,7 @@ jobs:
       EXTERNAL_PARENT: ${{ inputs.external_parent }}
     steps:
       - uses: actions/checkout@v4
-      - name: Test recovery, native streaming cursor and rate changes
+      - name: Test continual retention, replay cursor and native rate changes
         run: |
           set -euo pipefail
           python -m unittest discover -s tools -p test_train_135m_recovery.py
@@ -93,7 +93,7 @@ jobs:
           python tools/dialogue_frame.py normalized train train.jrvdlg
           python tools/dialogue_frame.py normalized validation validation.jrvdlg
           sha256sum -c previous/FRAME_SHA256SUMS
-      - name: Train with bounded adaptive rollback and retention checks
+      - name: Train with balanced replay, knowledge ledger and adaptive rollback
         id: training
         run: |
           set -euo pipefail

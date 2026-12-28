@@ -20,7 +20,7 @@ jobs:
       artifact: ${{ steps.parent.outputs.artifact }}
     steps:
       - uses: actions/checkout@v4
-      - name: Test recovery and select latest accepted parent
+      - name: Test continual ledger and select latest accepted parent
         id: parent
         env:
           GH_TOKEN: ${{ github.token }}

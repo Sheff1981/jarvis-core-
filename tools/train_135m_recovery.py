@@ -13,6 +13,8 @@ import re
 import shutil
 import subprocess
 
+from continual_retention import EXAM_TOTAL, MINIMUM_ACCEPTED_STEP, load_baseline, parse_exam
+
 POLICIES = ((16, 4, 0.125), (8, 4, 0.0625), (4, 4, 0.03125), (4, 2, 0.015625))
 PARAMETERS = 135285504
 
@@ -32,16 +34,8 @@ def metrics(text, label):
     return loss, accuracy, tokens
 
 
-def exam(text, label):
-    correct, total = map(int, one(text, rf"^{label}_RESULT exact=(\d+) total=(\d+)$"))
-    answers = re.findall(rf"^{label} question=(.*?) generated=.* expected=.* exact=(true|false) status=.*$", text, re.MULTILINE)
-    scores = {q: ok == "true" for q, ok in answers}
-    if total != 6 or len(answers) != total or len(scores) != total or sum(scores.values()) != correct:
-        raise ValueError(f"Incomplete or inconsistent {label}")
-    return correct, scores
 
-
-def gate(text, start, updates, period, anchor=None):
+def gate(text, start, updates, period, anchor=None, baseline=None):
     end = start + updates
     one(text, rf"^PASS resumed_checkpoint steps={end} parameters={PARAMETERS}$")
     replay, corpus, frames, targets, mass, inputs = map(int, one(
@@ -50,8 +44,12 @@ def gate(text, start, updates, period, anchor=None):
         raise ValueError("Training counters do not match policy")
     old_before, old_after = (metrics(text, f"VALIDATION_{x}") for x in ("BEFORE", "AFTER"))
     new_before, new_after = (metrics(text, f"CORPUS_VALIDATION_{x}") for x in ("BEFORE", "AFTER"))
-    score_before, exam_before = exam(text, "EXAM_BEFORE")
-    score_after, exam_after = exam(text, "EXAM")
+    total = EXAM_TOTAL if baseline is not None else 6
+    suite = baseline.suite if baseline is not None else None
+    score_before, exam_before, expected_before = parse_exam(text, "EXAM_BEFORE", total, suite)
+    score_after, exam_after, expected_after = parse_exam(text, "EXAM", total, suite)
+    if expected_before != expected_after:
+        raise ValueError("Exam targets changed")
     if old_before[2] != old_after[2] or new_before[2] != new_after[2] or exam_before.keys() != exam_after.keys():
         raise ValueError("Validation/test set changed")
     if anchor is None:
@@ -72,10 +70,20 @@ def gate(text, start, updates, period, anchor=None):
             reasons.append(f"{name} token accuracy decreased")
     if any(ok and not exam_after[q] for q, ok in exam_before.items()):
         reasons.append("previously correct exam answer lost")
-    return {"passed": not reasons, "reasons": reasons, "anchor": anchor, "old_before": old_before, "old_after": old_after,
+    info = {"passed": not reasons, "reasons": reasons, "anchor": anchor, "old_before": old_before, "old_after": old_after,
             "corpus_before": new_before, "corpus_after": new_after, "exam_before": score_before,
-            "exam_after": score_after, "replay_updates": replay, "corpus_updates": corpus,
+            "exam_after": score_after, "exam_total": total, "replay_updates": replay, "corpus_updates": corpus,
             "replay_targets": targets - mass, "corpus_targets": mass}
+    if baseline is not None:
+        if baseline.start != start:
+            raise ValueError("Ledger belongs to another checkpoint")
+        state = baseline.advance(text, exam_before, exam_after, end, replay)
+        if state["lost_skills"]:
+            # The previous-answer gate already rejects a loss. Keep named evidence.
+            if info["passed"]:
+                raise ValueError("Knowledge ledger disagrees with gate")
+        info["continual"] = state
+    return info
 
 
 def digest(path):
@@ -85,6 +93,25 @@ def digest(path):
 
 def write_checksums(directory, filenames, name="SHA256SUMS"):
     (directory / name).write_text("".join(f"{digest(directory / filename)}  {filename}\n" for filename in filenames))
+
+
+def verify_parent(parent, start):
+    required = {"trainer.jrvt", "vocab.jrvbpe", "cursor.txt", "retention.json", "retention.txt",
+                "training.txt", "manifest.txt", "FRAME_SHA256SUMS", "DATASET_SHA256SUMS",
+                "dataset-manifest.json"}
+    names = []
+    for line in (parent / "SHA256SUMS").read_text().splitlines():
+        match = re.fullmatch(r"[a-f0-9]{64} [ *]([A-Za-z0-9_.-]+)", line)
+        if not match:
+            raise ValueError("Invalid parent checksum entry")
+        names.append(match[1])
+    if set(names) != required or len(names) != len(required):
+        raise ValueError("Parent evidence is not completely checksum-protected")
+    subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=parent, check=True)
+    if ((parent / "retention.txt").read_text().strip() != "retention=PASS"
+            or (parent / "cursor.txt").read_text().split()[0] != str(start)
+            or f"steps={start}" not in (parent / "manifest.txt").read_text().splitlines()):
+        raise ValueError("Parent checkpoint metadata mismatch")
 
 
 def choose_parent(entries, seed_run=52189369965, seed_step=336):
@@ -122,12 +149,14 @@ def resolve(repo, current_run, output):
         artifacts = [a for page in pages(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100") for a in page["artifacts"]]
         entries.append((run["id"], artifacts))
     step, run, name = choose_parent(entries)
+    if step < MINIMUM_ACCEPTED_STEP:
+        raise RuntimeError("Known accepted checkpoint 400 or newer is unavailable; restore archive instead of resetting")
     with open(output, "a") as out:
         out.write(f"step={step}\nrun={run}\nartifact={name}\n")
     print(f"RESOLVED_PARENT step={step} run={run} artifact={name}")
 
 
-def recover(start, updates, attempt_fn, diagnostics, anchor=None):
+def recover(start, updates, attempt_fn, diagnostics, anchor=None, baseline=None):
     """The callback must load the same original parent for every attempt."""
     diagnostics.mkdir()
     if updates != 16:
@@ -135,10 +164,10 @@ def recover(start, updates, attempt_fn, diagnostics, anchor=None):
     for attempt, (size, period, scale) in enumerate(POLICIES, 1):
         print(f"RECOVERY_ATTEMPT {attempt}/{len(POLICIES)} updates={size} period={period} scale={scale}", flush=True)
         output, log = attempt_fn(attempt, size, period, scale)
-        info = gate(log, start, size, period, anchor)
+        info = gate(log, start, size, period, anchor, baseline)
         info.update(attempt=attempt, updates=size, end_step=start+size, replay_period=period, lr_scale=scale)
-        (diagnostics / f"attempt-{attempt}.json").write_text(json.dumps(info, indent=2) + "\n")
-        print("RETENTION", json.dumps(info), flush=True)
+        (diagnostics / f"attempt-{attempt}.json").write_text(json.dumps(info, indent=2, ensure_ascii=False) + "\n")
+        print("RETENTION", json.dumps(info, ensure_ascii=False), flush=True)
         if info["passed"]:
             return output, info
         shutil.rmtree(output)
@@ -146,22 +175,35 @@ def recover(start, updates, attempt_fn, diagnostics, anchor=None):
 
 
 def train(start, updates, parent_run, parent_artifact):
-    if updates != 16 or start < 336 or parent_artifact != f"jarvis-135m-mass-candidate-{start}":
+    if updates != 16 or start < MINIMUM_ACCEPTED_STEP or parent_artifact != f"jarvis-135m-mass-candidate-{start}":
         raise ValueError("Invalid training round")
     parent = Path("previous")
     if Path("result").exists() or Path("diagnostics").exists():
         raise ValueError("Refusing to overwrite an existing round")
     diagnostics = Path("diagnostics")
     frame_names = ("train.jrvdlg", "validation.jrvdlg")
+    # Verify again here before trusting the old retention report and lesson cursor.
+    verify_parent(parent, start)
+    corpus = Path("native-reference/corpora/dialogue-ru-v2")
+    validation = corpus / "validation.tsv"
+    parent_report = json.loads((parent / "retention.json").read_text())
+    baseline = load_baseline(start, parent_report,
+                             (parent / "training.txt").read_text(),
+                             (corpus / "train.tsv").read_bytes(), validation.read_bytes())
+    replay_path = Path("replay-curriculum.tsv")
+    with replay_path.open("xb") as stream:
+        stream.write(baseline.replay)
+    print(f"CONTINUAL_BASELINE step={start} mastered={len(baseline.mastered)} exam_total={EXAM_TOTAL} replay_cursor={baseline.cursor}", flush=True)
 
     def attempt_fn(attempt, size, period, scale):
         subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=parent, check=True)
         candidate = Path(f"attempt-{attempt}")
         candidate.mkdir()
         log_path = diagnostics / f"attempt-{attempt}.log"
-        env = dict(os.environ, JARVIS_REPLAY_PERIOD=str(period), JARVIS_LR_SCALE=str(scale))
+        env = dict(os.environ, JARVIS_REPLAY_PERIOD=str(period), JARVIS_LR_SCALE=str(scale),
+                   JARVIS_EXAM_LIMIT=str(EXAM_TOTAL), JARVIS_REPLAY_CURSOR=str(baseline.cursor))
         command = ["native-reference/target/release/jarvis-dialogue-mass", str(parent / "vocab.jrvbpe"),
-                   "native-reference/corpora/dialogue-ru-v2/train.tsv", "native-reference/corpora/dialogue-ru-v2/validation.tsv",
+                   str(replay_path), str(validation),
                    *frame_names, str(size), str(parent / "trainer.jrvt"), str(candidate),
                    str(parent / "cursor.txt"), "creator-authorized-experimental-training"]
         with log_path.open("w") as log:
@@ -176,13 +218,8 @@ def train(start, updates, parent_run, parent_artifact):
             raise ValueError("Invalid produced checkpoint")
         return candidate, log_path.read_text()
 
-    anchor = None
-    if start > 336:
-        parent_report = json.loads((parent / "retention.json").read_text())
-        if parent_report["passed"] is not True:
-            raise ValueError("Parent retention report not accepted")
-        anchor = parent_report["anchor"]
-    candidate, info = recover(start, updates, attempt_fn, diagnostics, anchor)
+    anchor = parent_report["anchor"]
+    candidate, info = recover(start, updates, attempt_fn, diagnostics, anchor, baseline)
     # Only a successfully validated candidate receives the canonical name.
     result = Path("result")
     candidate.rename(result)
@@ -195,8 +232,11 @@ def train(start, updates, parent_run, parent_artifact):
     shutil.copyfile(diagnostics / f"attempt-{info['attempt']}.json", result / "retention.json")
     (result / "manifest.txt").write_text(
         f"state=experimental_candidate\nrun_id={os.environ['GITHUB_RUN_ID']}\nparent_run={parent_run}\n"
-        f"parent_artifact={parent_artifact}\ncorpus_run=52174443424\nsteps={info['end_step']}\n" 
+        f"parent_artifact={parent_artifact}\ncorpus_run=52174443424\nsteps={info['end_step']}\n"
         f"accepted_updates={info['updates']}\n"
+        f"continual_schema=1\nexam_total={info['exam_total']}\n"
+        f"mastered_skills={len(info['continual']['mastered'])}\n"
+        f"replay_cursor={info['continual']['replay_cursor']}\n"
         f"replay_period={info['replay_period']}\nlr_scale={info['lr_scale']}\n"
         f"external_staging_weights_trained=true\ncode_sha={os.environ['GITHUB_SHA']}\n")
     write_checksums(result, ["trainer.jrvt", "vocab.jrvbpe", "cursor.txt", "dataset-manifest.json",

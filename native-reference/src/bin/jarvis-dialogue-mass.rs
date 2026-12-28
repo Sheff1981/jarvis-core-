@@ -100,11 +100,21 @@ fn replay_period_and_scale(period:&str,scale:&str,steps:usize)->io::Result<(usiz
     Ok((period,scale))
 }
 fn is_replay(i:usize,period:usize)->bool{(i+1)%period!=0}
-fn exam(trainer:&FullModelTrainer,tok:&ByteBpe,validation:&str,prefix:&str)->io::Result<()>{
+/// New continual rounds use a stable absolute replay cursor rather than
+/// recalculating it from the current retry's period. Legacy callers still
+/// follow their original deterministic policy.
+fn replay_index(start:u64,old_steps:usize,period:usize,len:usize,cursor:Option<u64>)->usize{
+    let base=cursor.map(u128::from).unwrap_or(start as u128*(period as u128-1)/period as u128);
+    ((base+old_steps as u128)%len as u128) as usize
+}
+fn exam_limit(value:&str)->io::Result<usize>{
+    match value {"6"=>Ok(6),"12"=>Ok(12),_=>Err(bad("Invalid exam limit"))}
+}
+fn exam(trainer:&FullModelTrainer,tok:&ByteBpe,validation:&str,prefix:&str,limit:usize)->io::Result<()>{
     // Unseen prompts; generated tokens only, no retrieval or canned answers.
     let mut exact=0;
     let mut tested=0;
-    for line in fs::read_to_string(validation)?.lines().filter(|s|!s.trim().is_empty()).take(6){
+    for line in fs::read_to_string(validation)?.lines().filter(|s|!s.trim().is_empty()).take(limit){
         let (question,expected)=line.split_once('\t').ok_or_else(||bad("Exam TSV"))?;
         let mut answer=String::new();
         let prompt=jarvis_native_reference::generation::dialogue_prompt(tok,"",&[],question,CONTEXT).map_err(model_error)?;
@@ -117,6 +127,7 @@ fn exam(trainer:&FullModelTrainer,tok:&ByteBpe,validation:&str,prefix:&str)->io:
         tested+=1;exact+=usize::from(pass);
         println!("{prefix} question={question:?} generated={answer:?} expected={expected:?} exact={pass} status={:?}",result.as_ref().map(|(g,_)|g.stop));
     }
+    if tested!=limit{return Err(bad("Incomplete exam suite"));}
     println!("{prefix}_RESULT exact={exact} total={tested}");
 
     Ok(())
@@ -131,6 +142,15 @@ fn run()->io::Result<()>{
     if fs::metadata(&a[1])?.len()>16*1024*1024{return Err(bad("Vocabulary budget"));}
     let tok=ByteBpe::from_artifact(&fs::read(&a[1])?).map_err(model_error)?;
     let train=read_windows(&tok,&a[2])?;let valid=read_windows(&tok,&a[3])?;
+    let limit=exam_limit(&std::env::var("JARVIS_EXAM_LIMIT").unwrap_or_else(|_|"6".into()))?;
+    let replay_cursor=match std::env::var("JARVIS_REPLAY_CURSOR"){
+        Ok(value)=>Some(value.parse::<u64>().map_err(|_|bad("Invalid replay cursor"))?),
+        Err(std::env::VarError::NotPresent)=>None,
+        Err(_)=>return Err(bad("Invalid replay cursor encoding")),
+    };
+    if replay_cursor.is_some()&&(train.len()!=84||limit!=12){
+        return Err(bad("Continual replay requires 84 single-window lessons and 12 exam questions"));
+    }
     let out=Path::new(&a[8]);if !out.is_dir(){return Err(bad("Missing output directory"));}
     let mut t=FullModelTrainer::load_checkpoint(Path::new(&a[7]),STATE,STATE).map_err(|e|bad(&format!("Resume: {e:?}")))?;
     if t.parameter_count()!=135285504||t.config().max_context!=CONTEXT||tok.vocab_size()!=32768{return Err(bad("Resume architecture mismatch"));}
@@ -151,7 +171,7 @@ fn run()->io::Result<()>{
     let ext_before=evaluate(&t,&external_valid)?;
     println!("VALIDATION_BEFORE loss={} accuracy={} tokens={}",before.0,before.1,before.2);
     println!("CORPUS_VALIDATION_BEFORE loss={} accuracy={} tokens={} windows={}",ext_before.0,ext_before.1,ext_before.2,external_valid.len());
-    exam(&t,&tok,&a[3],"EXAM_BEFORE")?;
+    exam(&t,&tok,&a[3],"EXAM_BEFORE",limit)?;
     let base_lr=t.optimizer_config().learning_rate;
     let effective_lr=base_lr*scale;
     t.set_learning_rate(effective_lr).map_err(model_error)?;
@@ -159,7 +179,7 @@ fn run()->io::Result<()>{
     let(mut old_steps,mut new_steps,mut all_targets,mut mass_targets,mut all_input)=(0usize,0usize,0usize,0usize,0usize);
     for i in 0..steps{
         let (w,source)=if is_replay(i,period){
-            let index=((start_step as u128*(period as u128-1)/period as u128+old_steps as u128)%train.len() as u128) as usize;
+            let index=replay_index(start_step,old_steps,period,train.len(),replay_cursor);
             old_steps+=1;(&train[index],"replay")
         }else{
             // The owned window outlives this iteration and does not retain previous batches.
@@ -180,6 +200,10 @@ fn run()->io::Result<()>{
     println!("CORPUS_VALIDATION_AFTER loss={} accuracy={} tokens={} windows={}",ext_after.0,ext_after.1,ext_after.2,external_valid.len());
     if t.steps()!=start_step+steps as u64||mass_targets==0||!after.0.is_finite()||!ext_after.0.is_finite(){return Err(bad("Invalid training result"));}
     println!("MASS_COUNTS replay_updates={old_steps} corpus_updates={new_steps} frames_touched={} supervised_targets={all_targets} corpus_targets={mass_targets} input_tokens={all_input}",stream.records);
+    if let Some(cursor)=replay_cursor{
+        let end=cursor.checked_add(old_steps as u64).ok_or_else(||bad("Replay cursor overflow"))?;
+        println!("REPLAY_CURSOR start={cursor} end={end} windows={}",train.len());
+    }
     let (offset,consumed)=stream.cursor();
     // Persist the original base rate; each subsequent round applies its explicit policy.
     t.set_learning_rate(base_lr).map_err(model_error)?;
@@ -190,7 +214,7 @@ fn run()->io::Result<()>{
     if restored.steps()!=start_step+steps as u64||restored.parameter_count()!=135285504{return Err(bad("Checkpoint mismatch"));}
     fs::write(out.join("cursor.txt"),format!("{} {offset} {consumed}\n",restored.steps()))?;
     println!("PASS resumed_checkpoint steps={} parameters={}",restored.steps(),restored.parameter_count());
-    exam(&restored,&tok,&a[3],"EXAM")?;
+    exam(&restored,&tok,&a[3],"EXAM",limit)?;
 
     Ok(())
 }
@@ -215,6 +239,16 @@ mod tests{
         assert!(replay_period_and_scale("1","1",32).is_err());
         assert!(replay_period_and_scale("8","1",4).is_err());
         assert!(replay_period_and_scale("4","NaN",32).is_err());
+    }
+    #[test]fn continual_replay_cursor_is_independent_of_retry_period(){
+        assert_eq!(exam_limit("12").unwrap(),12);
+        assert_eq!(exam_limit("6").unwrap(),6);
+        assert!(exam_limit("13").is_err());
+        assert_eq!(replay_index(400,0,4,84,Some(83)),83);
+        assert_eq!(replay_index(400,1,4,84,Some(83)),0);
+        assert_eq!(replay_index(400,1,2,84,Some(83)),0);
+        assert_eq!(replay_index(416,0,2,84,Some(95)),11);
+        assert_eq!(replay_index(400,0,4,84,None),300%84);
     }
     #[test]fn resume_exactly_and_approval(){
         let t=ByteBpe::new(&[]).unwrap();let b=frame();
