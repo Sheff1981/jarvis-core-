@@ -10,7 +10,7 @@ fn run()->io::Result<()>{
     if a.len()!=4{return Err(bad("usage: jarvis-dialogue-exam VOCAB CHECKPOINT EXAM_TSV"));}
     if fs::metadata(&a[1])?.len()>16*1024*1024||fs::metadata(&a[3])?.len()>1024*1024{return Err(bad("Input budget"));}
     let tok=ByteBpe::from_artifact(&fs::read(&a[1])?).map_err(err)?;
-    let t=FullModelTrainer::load_checkpoint(Path::new(&a[2]),STATE,STATE).map_err(err)?;
+    let t=FullModelTrainer::load_checkpoint(Path::new(&a[2]),STATE,STATE).map_err(|e|bad(&format!("Checkpoint: {e:?}")))?;
     let context=t.config().max_context;
     t.with_model(|m|if m.vocab_size()==tok.vocab_size(){Ok(())}else{Err(jarvis_native_reference::Error::Shape)}).map_err(err)?;
     let data=fs::read_to_string(&a[3])?;
