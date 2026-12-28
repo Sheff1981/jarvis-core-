@@ -1,0 +1,114 @@
+name: Native 135M continued foundation pretraining
+on:
+  push:
+    branches: [feature/native-model-init]
+    paths: ['.github/workflows/native-135m-foundation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test full-text dataset split and native training windows
+        run: |
+          set -euo pipefail
+          python -m unittest discover -s tools -p test_prepare_foundation_corpus.py
+          python -m unittest discover -s tools -p test_foundation_report.py
+          cargo test --manifest-path native-reference/Cargo.toml --bin jarvis-foundation
+      - name: Acquire immutable Russian encyclopedia text shard
+        run: |
+          set -euo pipefail
+          python -m pip install 'pyarrow==19.0.1'
+          mkdir -p source
+          shard=train-00000-of-00021.parquet
+          curl --fail --location --retry 4 --retry-delay 5 --connect-timeout 30 --max-time 1500 \
+            "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/90f4255398cf28a623e5843079bd99bce484e8ba/20231101.ru/$shard" -o "source/$shard"
+          python tools/prepare_foundation_corpus.py foundation-corpus "source/$shard"
+          sha256sum "source/$shard" > foundation-corpus/SOURCE_SHA256SUMS
+          (cd foundation-corpus && sha256sum *.jrvtext articles.jsonl.gz manifest.json SOURCE_SHA256SUMS > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-foundation-wikipedia-ru-v1
+          path: foundation-corpus/
+          retention-days: 7
+          compression-level: 1
+          if-no-files-found: error
+  train:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    concurrency:
+      group: jarvis-135m-mass-training
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve saved weights and language cursor
+        id: parent
+        run: |
+          set -euo pipefail
+          python tools/resolve_foundation_parent.py "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.parent.outputs.artifact }}
+          run-id: ${{ steps.parent.outputs.run }}
+          github-token: ${{ github.token }}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: jarvis-foundation-wikipedia-ru-v1
+          path: foundation-corpus
+      - name: Verify the exact data and checkpoint; continue native weights
+        id: training
+        env:
+          START_STEP: ${{ steps.parent.outputs.step }}
+          PARENT_KIND: ${{ steps.parent.outputs.kind }}
+          PARENT_RUN: ${{ steps.parent.outputs.run }}
+        run: |
+          set -euo pipefail
+          (cd previous && sha256sum -c SHA256SUMS)
+          (cd foundation-corpus && sha256sum -c SHA256SUMS)
+          if [[ "$PARENT_KIND" == foundation ]]; then
+            cmp previous/dataset-SHA256SUMS foundation-corpus/SHA256SUMS
+            cp previous/foundation_cursor.txt cursor.txt
+          else
+            grep -Fxq 'retention=PASS' previous/retention.txt
+            printf '%s 8 0 0\n' "$START_STEP" > cursor.txt
+          fi
+          cargo build --release --manifest-path native-reference/Cargo.toml --bin jarvis-foundation
+          mkdir result
+          native-reference/target/release/jarvis-foundation previous/vocab.jrvbpe foundation-corpus/train.jrvtext foundation-corpus/validation.jrvtext previous/trainer.jrvt cursor.txt result 40 native-reference/corpora/dialogue-ru-v2/train.tsv native-reference/corpora/dialogue-ru-v2/validation.tsv | tee result/training.txt
+          read -r end offset index replay < result/foundation_cursor.txt
+          test "$end" = "$((START_STEP+40))"
+          cp previous/vocab.jrvbpe result/
+          cp foundation-corpus/SHA256SUMS result/dataset-SHA256SUMS
+          cp foundation-corpus/manifest.json result/dataset-manifest.json
+          python tools/foundation_report.py result "$START_STEP" "$PARENT_RUN"
+          (cd result && sha256sum trainer.jrvt vocab.jrvbpe foundation_cursor.txt training.txt dataset-SHA256SUMS dataset-manifest.json manifest.txt foundation.json > SHA256SUMS)
+          echo "step=$end" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-135m-foundation-${{ steps.training.outputs.step }}
+          path: result
+          retention-days: 7
+          compression-level: 1
+          if-no-files-found: error
+      - name: Record continuation marker only after complete artifact
+        run: |
+          set -euo pipefail
+          mkdir foundation-marker
+          cp result/manifest.txt result/foundation.json foundation-marker/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-foundation-saved-${{ steps.training.outputs.step }}
+          path: foundation-marker
+          retention-days: 90
