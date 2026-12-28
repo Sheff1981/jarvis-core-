@@ -49,10 +49,20 @@ pub fn matmul_backward(a:&Tensor,b:&Tensor,dy:&Tensor,budget:usize)->Result<Pair
         let sum=(0..n).map(|j|g[i*n+j] as f64*bv[p*n+j] as f64).sum::<f64>();
         da.push(sum as f32);
     }}
-    for p in 0..k{for j in 0..n{
-        let sum=(0..m).map(|i|av[i*k+p] as f64*g[i*n+j] as f64).sum::<f64>();
-        db.push(sum as f32);
-    }}
+    // Fixed-size tiles keep upstream reads contiguous without heap scratch.
+    for p in 0..k{
+        for base in (0..n).step_by(32){
+            let width=(n-base).min(32);
+            let mut sums=[0.0f64;32];
+            for i in 0..m{
+                let a=av[i*k+p] as f64;
+                for (s,&v) in sums[..width].iter_mut().zip(&g[i*n+base..i*n+base+width]){
+                    *s+=a*v as f64;
+                }
+            }
+            db.extend(sums[..width].iter().map(|&s|s as f32));
+        }
+    }
     Ok(PairGrad{first:Tensor::from_f32(a.shape().clone(),da,budget)?,
         second:Tensor::from_f32(b.shape().clone(),db,budget)?})
 }
@@ -202,6 +212,19 @@ mod tests{
             let denom=(p[i]-m[i]) as f64;
             let numeric=(f(&t(x.shape().dims(),&p))-f(&t(x.shape().dims(),&m)))/denom;
             assert!((numeric-a as f64).abs()<tol,"index {i}: {a} vs {numeric}");
+        }
+    }
+    #[test] fn matmul_tiled_matches_scalar(){
+        for n in [1,31,32,33,65]{
+            let (m,k)=(7,5);
+            let a:Vec<f32>=(0..m*k).map(|i|((i%13) as f32-6.0)/7.0).collect();
+            let b=vec![0.25;k*n];
+            let g:Vec<f32>=(0..m*n).map(|i|((i%17) as f32-8.0)/9.0).collect();
+            let d=matmul_backward(&t(&[m,k],&a),&t(&[k,n],&b),&t(&[m,n],&g),B).unwrap();
+            for p in 0..k{for j in 0..n{
+                let expected=(0..m).map(|i|a[i*k+p] as f64*g[i*n+j] as f64).sum::<f64>() as f32;
+                assert_eq!(vals(&d.second).unwrap()[p*n+j].to_bits(),expected.to_bits());
+            }}
         }
     }
     #[test] fn matmul_finite_difference(){
