@@ -1,0 +1,9 @@
+[package]
+name = "jarvis-native-accelerator"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+jarvis-native-reference = { path = "../native-reference" }
+tch = "=0.18.1"
