@@ -215,6 +215,10 @@ impl FullModelTrainer{
     pub fn steps(&self)->u64{self.steps}
     pub fn parameter_count(&self)->usize{self.elements}
     pub fn weights(&self)->&[Tensor]{&self.weights}
+    /// Read-only optimizer migration: canonical parameter order, no reset.
+    pub fn optimizer_moments(&self,index:usize)->Option<(&[f64],&[f64])>{
+        self.optimizers.get(index).map(|o|(o.first.as_slice(),o.second.as_slice()))
+    }
     pub fn config(&self)->ModelConfig{self.config}
     pub fn optimizer_config(&self)->AdamWConfig{self.optimizer_config}
 

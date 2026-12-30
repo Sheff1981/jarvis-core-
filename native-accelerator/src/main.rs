@@ -7,6 +7,8 @@ use jarvis_native_reference::{
 use std::{collections::BTreeMap, error::Error, fs::{self, File}, io::{self, Read}, time::Instant};
 use tch::{nn::{self, OptimizerConfig}, Device, Kind, Tensor};
 
+mod epochs;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const BILLION_RU: DecoderLayout = DecoderLayout { vocab: 32768, ..DecoderLayout::BILLION };
 const EXPECTED: u64 = 1_036_077_056;
@@ -195,8 +197,9 @@ fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [cmd] if cmd == "plan" => plan(),
+        [cmd, inputs, parent, out, updates] if cmd == "epochs-135m" => epochs::run(inputs,parent,out,updates),
         [cmd, vocab, train, valid] if cmd == "gpu-smoke" => gpu_smoke(vocab, train, valid),
-        _ => Err(invalid("Usage: jarvis-native-accelerator plan | gpu-smoke VOCAB TRAIN VALID")),
+        _ => Err(invalid("Usage: jarvis-native-accelerator plan | gpu-smoke VOCAB TRAIN VALID | epochs-135m INPUTS PARENT OUT MAX_UPDATES")),
     }
 }
 fn main() {
